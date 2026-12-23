@@ -1085,6 +1085,9 @@ bool load_v32_config(const std::string& model_dir, DirectPackData& out, std::str
     out.kv["candidate_block_size"] = "1";
     out.kv["candidate_source_layer_id"] = "-1";
     out.kv["rope_theta"] = fmt_double(num("rope_theta", 1e4));
+    // V3.2 has one RoPE; freqs_comp (what ratio>0 layers rotate by) is the same YaRN over the config's
+    // original context, so the compress base mirrors the main one.
+    out.kv["compress_rope_theta"] = fmt_double(num("rope_theta", 1e4));
     out.kv["rope_scaling.factor"] = fmt_double(num("rope_scaling.factor", 1.0));
     out.kv["rope_scaling.beta_fast"] = fmt_double(num("rope_scaling.beta_fast", 32.0));
     out.kv["rope_scaling.beta_slow"] = fmt_double(num("rope_scaling.beta_slow", 1.0));
