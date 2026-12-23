@@ -23,6 +23,7 @@ enum class ModelFamily {
     Xing4_0,     ///< XingChen Xing4.0-29B-A4B: standard MLA, top-4 sigmoid MoE behind two dense blocks, Sinkhorn mHC
     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
     Ling32Air,    ///< inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE with FWHT-128 slabs, .strata v1.1)
+    MuseGlimmer,  ///< Meta Muse Glimmer 30B / 1.5-30B (dense 52-layer hybrid sliding/full attention + QK-norm + logit softcap)
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
@@ -33,6 +34,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
     // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3
     if (arch == "bailing_moe_v3" || arch == "bailing_moe_v3_vl" || arch == "bailing_moe_v3_vision" || arch == "ling_3_2_air") return ModelFamily::Ling32Air;
+    if (arch == "muse-glimmer" || arch == "muse_glimmer") return ModelFamily::MuseGlimmer;
     return ModelFamily::Unknown;
 }
 
@@ -51,6 +53,8 @@ inline const char* model_family_arch(ModelFamily f) {
         return "inkling2_loop";
     case ModelFamily::Ling32Air:
         return "bailing_moe_v3";
+    case ModelFamily::MuseGlimmer:
+        return "muse-glimmer";
     default:
         return "";
     }
@@ -71,6 +75,8 @@ inline const char* model_family_title(ModelFamily f) {
         return "Thinking Machines Inkling 2 Mini";
     case ModelFamily::Ling32Air:
         return "Ling-3.2-Air";
+    case ModelFamily::MuseGlimmer:
+        return "Muse Glimmer";
     default:
         return "an unknown model";
     }
@@ -100,6 +106,10 @@ inline std::string model_family_not_supported(ModelFamily f) {
                "path yet. `strata --families` lists what this build runs";
 #endif
     }
+    if (f == ModelFamily::MuseGlimmer)
+        return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
+               "') needs a CUDA build made with -DSTRATA_BUILD_GLIMMER=ON; this build does not run it yet. "
+               "`strata --families` lists what this build runs";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
            "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";

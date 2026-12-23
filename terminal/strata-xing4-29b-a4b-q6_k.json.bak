@@ -1,0 +1,30 @@
+{
+ "exe": "component:strata-engine",
+ "args": [
+  "--native",
+  "/data/Xing4.0-29B-A4B-GGUF/xing4_0-29b-q6_k.gguf",
+  "--context",
+  "4096",
+  "--chunk",
+  "256"
+ ],
+ "cwd": "/work/Strata/terminal",
+ "tokenizer": "/work/Strata/packs/xing4-29b-a4b-q6_k/tokenizer",
+ "model_name": "xing4-29b-a4b-q6_k",
+ "arch": "xing4_0",
+ "log": "/work/Strata/terminal/strata-xing4-29b-a4b-q6_k.log",
+ "lib_dirs": [],
+ "port": 8080,
+ "drafting": "off",
+ "gpu": 0,
+ "gpus_asked": true,
+ "args_written": [
+  "--native",
+  "/data/Xing4.0-29B-A4B-GGUF/xing4_0-29b-q6_k.gguf",
+  "--context",
+  "4096",
+  "--chunk",
+  "256"
+ ],
+ "state_epoch": 1
+}
