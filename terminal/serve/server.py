@@ -7813,7 +7813,7 @@ class Service:
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
-                                    if ev.kind == "content":
+                                    if self.family == "xing4" and ev.kind == "content":
                                         answer_text = (answer_text + (ev.text or ""))[-ANSWER_TAIL_CHARS:]
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
@@ -7861,7 +7861,7 @@ class Service:
                                             break
                                 if n >= next_answer_check:
                                     next_answer_check = n + ANSWER_CHECK_EVERY
-                                    if answer_text and parser.clean and not detok.pending():
+                                    if self.family == "xing4" and answer_text and parser.clean and not detok.pending():
                                         answer_looped = answer_loop_reason(answer_text)
                                         if answer_looped is not None:
                                             finish = "length"
