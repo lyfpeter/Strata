@@ -61,6 +61,10 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
 /// pre / post / comb as hc_split_sinkhorn (comb[t][j * hc + k], j the source stream, k the destination).  Strides: mixes
 /// 32, pre / post 8, comb 64 floats a row.
 void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
+/// The plain-residual stand-in for an architecture without Hyper-Connections (V3.2 / Xing4.1): fills the hc_mix +
+/// hc_split outputs every consumer reads - mix row = [1, 0, ..] (hc_pre_norm then sums the one stream: the plain h),
+/// pre / post = 1, comb = identity (hc_post then adds y and the residual as-is). One thread a token.
+void hc_plain(int T, float* mixes, float* pre, float* post, float* comb, cudaStream_t s);
 /// hc_mix then hc_split in one launch (cnt: T zeroed unsigned counters, left zero; n_mix <= 32, T <= kWin): the last block of a token
 /// runs the split - the same arithmetic as the two launches
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,

@@ -2317,6 +2317,22 @@ void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float 
 #endif
     strata_ds4_launch(hc_mix_kernel, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes);
 }
+__global__ void hc_plain_kernel(int T, float* __restrict__ mixes, float* __restrict__ pre,
+                                float* __restrict__ post, float* __restrict__ comb) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+    float* mx = mixes + (size_t) t * 32;
+    for (int i = 0; i < 32; ++i) mx[i] = 0.0f;
+    mx[0] = 1.0f;
+    pre += (size_t) t * 8, post += (size_t) t * 8, comb += (size_t) t * 64;
+    pre[0] = post[0] = 1.0f;
+    for (int i = 1; i < 8; ++i) pre[i] = post[i] = 0.0f;
+    for (int i = 0; i < 64; ++i) comb[i] = 0.0f;
+    comb[0] = 1.0f;
+}
+void hc_plain(int T, float* mixes, float* pre, float* post, float* comb, cudaStream_t s) {
+    strata_ds4_launch(hc_plain_kernel, cdiv(T, kThreads), kThreads, 0, s, T, mixes, pre, post, comb);
+}
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
                   float* comb, cudaStream_t s) {

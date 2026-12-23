@@ -568,6 +568,8 @@ const std::unordered_map<std::string, std::string>& layer_tensor_map() {
         {"hnorm.weight", "hnorm.weight"},
         {"eh_proj.weight", "eh_proj.weight"},
         {"shared_head.norm.weight", "shared_head.norm.weight"},
+        {"input_layernorm.weight", "attn_norm.weight"},          // V3.2 HF's layer norm names
+        {"post_attention_layernorm.weight", "ffn_norm.weight"},
         {"hc_attn_fn.weight", "hc_attn_fn"},
         {"hc_attn_base.weight", "hc_attn_base"},
         {"hc_attn_scale.weight", "hc_attn_scale"},

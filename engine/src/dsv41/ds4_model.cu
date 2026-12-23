@@ -973,6 +973,7 @@ struct Layer {
     int ik_src = -1;   // the kv source whose index keys its indexer reads
     int eg = -1;       // engram layer index, or -1
     x3::Mat wq_a, wq_b, wkv, wo_a[16], wo_b, s1, s2, s3, c_wkv, c_wgate, i_wq_b, i_wk, eg_wkv;
+    x3::Mat wo;   // (v32) the single output projection attn.wo.weight [dim, heads*hd] - no wo_a x wo_b
     float *q_norm = nullptr, *kv_norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr, *c_norm = nullptr,
           *ik_norm = nullptr, *sink = nullptr, *hca_fn = nullptr, *hca_scale = nullptr, *hca_base = nullptr,
           *hcf_fn = nullptr, *hcf_scale = nullptr, *hcf_base = nullptr, *gate_bias = nullptr, *eg_w = nullptr,
@@ -3160,12 +3161,20 @@ struct Model::Impl {
             const std::string& P = l.name;
             size_t b = 0;
             if (l.mtp && l.il == g.nl) b += mat_bytes("mtp.0.main_proj");
-            for (const char* m : {"attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b", "ffn.shared_experts.w1",
-                                  "ffn.shared_experts.w2", "ffn.shared_experts.w3", "attn.compressor.wkv",
-                                  "attn.compressor.wgate", "attn.indexer.wq_b", "attn.indexer.wk", "engram.wkv"})
-                b += mat_bytes(P + m);
-            for (int gi = 0; gi < g.o_groups; ++gi) b += mat_bytes(P + "attn.wo_a.slice." + std::to_string(gi));
-            b += tensor_bytes(P + "hc_attn_fn") + tensor_bytes(P + "hc_ffn_fn") + tensor_bytes(P + "ffn.gate.weight");
+            if (g.variant == 1) {
+                for (const char* m : {"attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo",
+                                      "attn.indexer.wq_b", "attn.indexer.wk",
+                                      "ffn.shared_experts.w1", "ffn.shared_experts.w2", "ffn.shared_experts.w3"})
+                    b += mat_bytes(P + m);
+                b += tensor_bytes(P + "ffn.gate.weight");
+            } else {
+                for (const char* m : {"attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b", "ffn.shared_experts.w1",
+                                      "ffn.shared_experts.w2", "ffn.shared_experts.w3", "attn.compressor.wkv",
+                                      "attn.compressor.wgate", "attn.indexer.wq_b", "attn.indexer.wk", "engram.wkv"})
+                    b += mat_bytes(P + m);
+                for (int gi = 0; gi < g.o_groups; ++gi) b += mat_bytes(P + "attn.wo_a.slice." + std::to_string(gi));
+                b += tensor_bytes(P + "hc_attn_fn") + tensor_bytes(P + "hc_ffn_fn") + tensor_bytes(P + "ffn.gate.weight");
+            }
             b += (size_t) g.win * win_rb() + (2u << 20);
             l.dense_bytes = b;
         }
@@ -5341,6 +5350,23 @@ struct Model::Impl {
             const int nm = l0.nm, na = g.heads / std::max(1, l.ahn), ha = l.ah0 / std::max(1, l.ahn);
             const std::string& P = l.name;
             const std::string A = P + "attn.";
+            if (g.variant == 1) {
+                // V3.2: the plain DeepSeek layer - single o_proj, no sinks, no hc weights, no compressor
+                bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) &&
+                          (l.ahn == 0 || mat(d, A + "wq_b", l.wq_b, err, acct, ha, na, true)) &&
+                          mat(d, A + "wkv", l.wkv, err, acct) &&
+                          (l.ahn == 0 || mat(d, A + "wo", l.wo, err, acct, ha, na, true)) &&
+                          f32(d, A + "q_norm.weight", l.q_norm, err, acct, (size_t) g.q_lora) &&
+                          f32(d, A + "kv_norm.weight", l.kv_norm, err, acct, (size_t) g.hd) &&
+                          f32(d, P + "attn_norm.weight", l.attn_norm, err, acct, (size_t) g.dim) &&
+                          f32(d, P + "ffn_norm.weight", l.ffn_norm, err, acct, (size_t) g.dim) &&
+                          f32(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
+                          f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
+                          mat(d, P + "ffn.shared_experts.w1", l.s1, err, acct, mi, nm, true, l.il % nm) &&
+                          mat(d, P + "ffn.shared_experts.w2", l.s2, err, acct, mi, nm, false, l.il % nm) &&
+                          mat(d, P + "ffn.shared_experts.w3", l.s3, err, acct, mi, nm, true, l.il % nm);
+                if (!ok) return false;
+            } else {
             bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) &&
                       (l.ahn == 0 || mat(d, A + "wq_b", l.wq_b, err, acct, ha, na, true)) &&
                       mat(d, A + "wkv", l.wkv, err, acct) &&
@@ -5372,6 +5398,7 @@ struct Model::Impl {
                 if (l.ratio > 1 && (!dalloc(d, l.c_kv, (size_t) l.ratio * g.hd, err) ||
                                     !dalloc(d, l.c_score, (size_t) l.ratio * g.hd, err)))
                     return false;
+            }
             }
             if (l.ix_src) {
                 const std::string I = A + "indexer.";
@@ -11984,13 +12011,16 @@ struct Model::Impl {
         }
         prof_mark(d, 4);
         // attention
+        if (g.variant == 1) {   // V3.2: no Hyper-Connections; the plain residual the hc kernels would degenerate to
+            hc_plain(T, c.mix, c.a_pre, c.a_post, c.a_comb, s);
+        } else
 #if defined(STRATA_METAL)
         // the mix and the split in one dispatch (hc_mix + hc_split were two, back to back on the same token)
         hc_mix_split(c.h, l.hca_fn, g.hc * g.dim, (2 + g.hc) * g.hc, T, g.eps, c.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, c.a_pre, c.a_post, c.a_comb, s);
 #else
-        if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err)) return false;
-        hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
+        { if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err)) return false;
+          hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s); }
 #endif
         dump_sub(d, "mix0", l.il, p0, T, c.mix, (size_t) T * 32 * 4);
         hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s);
@@ -12207,13 +12237,17 @@ struct Model::Impl {
             finish(c.o, na * NHL, HD, HD, fo, s);
             if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
             x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
-            const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                          OG * g.o_lora, 0.0f, err))
-                    return false;
-            x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            if (g.variant == 1) {   // V3.2: one plain o_proj over the whole head span
+                if (!gemm(d, c, l.wo, c.o16, HQ, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            } else {
+                const int per = HQ / OG;
+                for (int gi = 0; gi < OG; ++gi)
+                    if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
+                              OG * g.o_lora, 0.0f, err))
+                        return false;
+                x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
+                if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            }
             if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
@@ -12222,13 +12256,16 @@ struct Model::Impl {
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
         prof_mark(d, 1);
         // the MoE
+        if (g.variant == 1) {   // V3.2: the plain residual, again
+            hc_plain(T, c.mix, c.f_pre, c.f_post, c.f_comb, s);
+        } else
 #if defined(STRATA_METAL)
         // the FFN half of the same fusion: mix and split in one dispatch
         hc_mix_split(c.h, l.hcf_fn, g.hc * g.dim, (2 + g.hc) * g.hc, T, g.eps, c.mix, l.hcf_scale, l.hcf_base, H,
                      g.sinkhorn, g.hc_eps, c.f_pre, c.f_post, c.f_comb, s);
 #else
-        if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
-        hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
+        { if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
+          hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s); }
 #endif
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
@@ -14631,6 +14668,9 @@ struct Model::Impl {
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
         // attention
+        if (g.variant == 1) {   // V3.2: the plain residual (no Hyper-Connections)
+            hc_plain(T, d.mix, d.a_pre, d.a_post, d.a_comb, s);
+        } else
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
@@ -14689,12 +14729,16 @@ struct Model::Impl {
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
         if (NHL > 0) {
-            x3::MvJob j[16];
-            const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
-            if (!mv_n(d, j, OG, err)) return false;
-            if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            if (g.variant == 1) {   // V3.2: one plain o_proj
+                if (!mv(d, {job(l.wo, d.o, d.ao, T, HQ, D)}, err)) return false;
+            } else {
+                x3::MvJob j[16];
+                const int per = HQ / OG;
+                for (int gi = 0; gi < OG; ++gi)
+                    j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
+                if (!mv_n(d, j, OG, err)) return false;
+                if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            }
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
@@ -14704,6 +14748,9 @@ struct Model::Impl {
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
         // the MoE
+        if (g.variant == 1) {   // V3.2: the plain residual, again
+            hc_plain(T, d.mix, d.f_pre, d.f_post, d.f_comb, s);
+        } else
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
                      g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
