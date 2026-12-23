@@ -676,9 +676,9 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
         return;
     }
     const uint8_t* kr = kc + (size_t) p * kv_row_bytes(KF, HD);
-    float acc[32];
+    float acc[64];   // V3.2 (Xing4.1): the indexer runs 64 heads
 #pragma unroll
-    for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
+    for (int h = 0; h < 64; ++h) acc[h] = 0.0f;
 #pragma unroll 2
     for (int c = 0; c < HD; c += 8) {
         float kv[8];
@@ -694,7 +694,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
             for (int x = 0; x < 8; ++x) kv[x] = bf16f(b[x]);
         }
 #pragma unroll
-        for (int h = 0; h < 32; ++h) {
+        for (int h = 0; h < 64; ++h) {
             if (h >= heads) break;
             const float* qh = qs + h * HD + c;
 #pragma unroll
@@ -703,7 +703,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
     }
     float s = 0.0f;
 #pragma unroll
-    for (int h = 0; h < 32; ++h) {
+    for (int h = 0; h < 64; ++h) {
         if (h >= heads) break;
         s += fmaxf(acc[h], 0.0f) * qs[heads * HD + h];
     }
@@ -925,13 +925,13 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
                 for (int x = 0; x < 8; ++x) s += qs[lane * 16 + x] * bf16f(pa[x]);
 #pragma unroll
                 for (int x = 0; x < 8; ++x) s += qs[lane * 16 + 8 + x] * bf16f(pb[x]);
-                if (KD > 512) {   // the rotated tail (V3.2): values 512 .. KD, two at a time
+                if (KD > 512) {   // the rotated tail (V3.2): q's values 512 .. KD are floats, k's bf16
                     const uint32_t* tail = (const uint32_t*) (rr + 512);
-                    const uint32_t qt = *(const uint32_t*) (qs + 512 + lane * 2 - 0);   // (lane*2 < 64)
                     const int nv = (KD - 512) / 2;
                     if (lane < nv) {
-                        s += bf16f((uint16_t) (qt & 0xffffu)) * bf16f((uint16_t) (tail[lane] & 0xffffu));
-                        s += bf16f((uint16_t) (qt >> 16)) * bf16f((uint16_t) (tail[lane] >> 16));
+                        const uint32_t kt = tail[lane];   // two bf16 values of k's tail
+                        s += qs[512 + lane * 2] * bf16f((uint16_t) (kt & 0xffffu));
+                        s += qs[512 + lane * 2 + 1] * bf16f((uint16_t) (kt >> 16));
                     }
                 }
                 s = warp_sum(s);
@@ -2458,7 +2458,8 @@ __global__ void __launch_bounds__(kThreads) v32_absorb_kernel(const uint16_t* __
     const int h = blockIdx.x, t = blockIdx.y;
     const float* qi = q_in + ((size_t) t * heads + h) * 192;
     float* qo = q_out + ((size_t) t * heads + h) * 576;
-    const uint16_t* wcol = wkv + (size_t) h * 128 * 512;
+    // kv_b_proj is [W_UK; W_UV] a head: head h owns W_UK rows [h*256, h*256+128)
+    const uint16_t* wcol = wkv + (size_t) h * 256 * 512;
     for (int r = threadIdx.x; r < 512; r += kThreads) {
         float s = 0.0f;
         for (int j = 0; j < 128; ++j) s += qi[j] * bf16f(wcol[(size_t) j * 512 + r]);
@@ -2471,6 +2472,27 @@ void v32_absorb(const uint16_t* wkv, const float* q_in, int heads, int T, float*
     if (T > 0) strata_ds4_launch(v32_absorb_kernel, dim3(heads, T), kThreads, 0, s, wkv, q_in, heads, q_out);
 }
 
+// V3.2's absorbed attention output: y[t][h][512] (the softmax-weighted latent rows) through head
+// h's W_UV (kv_b_proj rows [h*256+128, h*256+256), [128, 512]) -> v[t][h][128].  The v rows lie
+// yr (512*heads values) / vr (128*heads values) apart, one window row of the caller's buffers.
+__global__ void __launch_bounds__(kThreads) v32_output_kernel(const uint16_t* __restrict__ wkv,
+                                                              const float* y_in, int heads,
+                                                              long long vr, float* __restrict__ v_out) {
+    const int h = blockIdx.x, t = blockIdx.y;
+    const float* yi = y_in + (size_t) t * 512 * heads + (size_t) h * 512;
+    float* vo = v_out + (size_t) t * vr + (size_t) h * 128;
+    const uint16_t* wrow = wkv + (size_t) (h * 256 + 128) * 512;
+    for (int r = threadIdx.x; r < 128; r += kThreads) {
+        float s = 0.0f;
+        for (int j = 0; j < 512; ++j) s += yi[j] * bf16f(wrow[(size_t) r * 512 + j]);
+        vo[r] = s;
+    }
+}
+void v32_output(const uint16_t* wkv, const float* y_in, int heads, int T, float* v_out, long long vr,
+                cudaStream_t s) {
+    if (T > 0) strata_ds4_launch(v32_output_kernel, dim3(heads, T), kThreads, 0, s, wkv, y_in, heads, vr, v_out);
+}
+
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl, const VlBits* vl) {
     static const VlBits none = {};
@@ -2480,6 +2502,62 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 #endif
     strata_ds4_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w, vl != nullptr ? bias_vl : nullptr,
                                    vl != nullptr ? *vl : none);
+}
+
+// DeepSeek-V3.2's router (Xing4.1): sc = sigmoid(logits), the top k of sc + bias, weights the
+// unbiased sigmoid scores renormalised over the picks (norm_topk_prob) times route_scale - the
+// bias only steers the selection (noaux_tc), it never touches the weights.
+__global__ void __launch_bounds__(512) route_sig_kernel(const float* __restrict__ logits,
+                                                        const float* __restrict__ bias, int n, int k,
+                                                        float route_scale, int* idx, float* w) {
+    __shared__ float sc[1024], bs[1024];
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ int pick[16];
+    const int t = blockIdx.x;
+    logits += (size_t) t * 1024;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        sc[i] = 1.0f / (1.0f + expf(-logits[i]));
+        bs[i] = sc[i] + bias[i];
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    for (int r = 0; r < k; ++r) {
+        float best = -FLT_MAX;
+        int bix = 0x7fffffff;
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            if (bs[i] > best || (bs[i] == best && i < bix)) best = bs[i], bix = i;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+            if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+        }
+        if (lane == 0) bv[wp] = best, bi[wp] = bix;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float b = -FLT_MAX;
+            int ix = 0x7fffffff;
+            for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
+                if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
+            if (ix >= n) ix = route_fallback_pick(pick, r, n);
+            pick[r] = ix;
+            bs[ix] = -FLT_MAX;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int r = 0; r < k; ++r) s += sc[pick[r]];
+        for (int r = 0; r < k; ++r) {
+            idx[(size_t) t * kPicks + r] = pick[r];
+            w[(size_t) t * kPicks + r] = sc[pick[r]] / (s + 1e-20f) * route_scale;
+        }
+    }
+}
+
+void route_sig(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
+               cudaStream_t s) {
+    strata_ds4_launch(route_sig_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w);
 }
 
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {
@@ -2503,7 +2581,7 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt) {
-    if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
+    if (hd != 128 || heads > 64 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {   // V3.2: 64 heads
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
         return;
     }
@@ -2651,6 +2729,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 }
 
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s) {
+    if (n <= 0) return;   // (v32: no window ring)
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::ring_to_ext(ring, ext, (long long) p0, n, d, kv_row_bytes(kKvFp8, d))) return;
 #endif

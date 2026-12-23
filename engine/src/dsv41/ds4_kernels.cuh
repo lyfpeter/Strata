@@ -105,6 +105,11 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
 /// dots, each lane 16 of the 128; the rope part copied two at a time.
 void v32_absorb(const uint16_t* wkv, const float* q_in, int heads, int T, float* q_out, cudaStream_t s);
 
+/// V3.2's absorbed attention output: y[t][h][512] (softmax-weighted latent rows) x head h's W_UV
+/// (kv_b_proj rows [h*256+128, h*256+256)) -> v[t][h][128], the window rows vr values apart.
+void v32_output(const uint16_t* wkv, const float* y_in, int heads, int T, float* v_out, long long vr,
+                cudaStream_t s);
+
 /// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows
 /// kPicks apart).  Rows of image tokens (bit t of vl) take bias_vl instead (training's noaux_tc_for_vl).
@@ -114,6 +119,12 @@ struct VlBits {
 };
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl = nullptr, const VlBits* vl = nullptr);
+
+/// V3.2 (Xing4.1) router: scores = sigmoid(logits), top `k` of scores + bias, weights the unbiased
+/// sigmoid scores renormalised over the picks (norm_topk_prob) times route_scale; the bias only
+/// steers the selection (noaux_tc), never the weights.  idx / w rows kPicks apart.
+void route_sig(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
+               cudaStream_t s);
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);

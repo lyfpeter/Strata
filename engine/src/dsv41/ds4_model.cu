@@ -652,6 +652,9 @@ struct Geo {
                        // latent KV with a single-level global token top-k indexer; no hyper-connection,
                        // no grouped output projection; kv_lora/rope split head_dim 512+64 -> here 576)
     int trunk = 0;     // (v32) the trunk's layers (nl keeps the MTP layer in the count)
+    int n_dense = 0;   // (v32) the leading dense-FFN blocks: no router, no experts, their MLP rides
+                       // as the layer's shared-expert slots (ffn.shared_experts.w{1,3,2})
+    int ff_dense = 0;  // (v32) a dense block's FFN width (intermediate_size, wider than the experts')
     float eps = 1e-20f, hc_eps = 1e-6f, route_scale = 1.0f, lim = 0.0f;
     double rope_theta = 1e4, comp_theta = 1e4, factor = 1.0, beta_fast = 32, beta_slow = 1;
     std::vector<int> ratios, kv_src, ix_src, eg_layers;
@@ -662,6 +665,8 @@ struct Geo {
     void from(const Pack& p) {
         variant = p.num("variant", 0) == 1 ? 1 : 0;
         trunk = (int) p.num("trunk_layers", (double) p.num("num_hidden_layers", 0));
+        n_dense = variant == 1 ? (int) p.num("first_k_dense_replace", 0) : 0;
+        ff_dense = (int) p.num("intermediate_size", 0);
         vocab = (int) p.num("vocab_size", 0), dim = (int) p.num("hidden_size", 0);
         nl = (int) p.num("num_hidden_layers", 0), heads = (int) p.num("num_attention_heads", 0);
         hd = (int) p.num("head_dim", 0), rd = (int) p.num("qk_rope_head_dim", 0);
@@ -689,6 +694,9 @@ struct Geo {
         n_mtp = d_block > 0 && (int) ratios.size() > nl &&
                         (p.get("mtp.0.attn.wq_a.trellis") != nullptr || p.get("mtp.0.attn.wq_a.weight") != nullptr)
                     ? (int) ratios.size() - nl : 0;
+        // V3.2 has no hyper-connections, but the residual path runs through the hc kernels:
+        // one plain stream (hc 1) with hc_plain's coefficients is the standard DeepSeek residual.
+        if (variant == 1) { hc = 1; sinkhorn = 0; }
     }
 };
 
@@ -732,6 +740,7 @@ struct Dev {
           *a_post = nullptr, *a_comb = nullptr, *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr, *pre = nullptr,
           *glog = nullptr, *rw = nullptr, *moe_out = nullptr, *sg = nullptr, *su = nullptr, *sh = nullptr,
           *sh_out = nullptr, *cpu_part = nullptr, *eg_x = nullptr, *eg_kv = nullptr, *logits = nullptr,
+          *lat32 = nullptr,
           *freqs_win = nullptr, *freqs_comp = nullptr, *xe = nullptr, *xg = nullptr, *xu = nullptr, *xhh = nullptr,
           *ed = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
@@ -968,6 +977,7 @@ struct Layer {
     std::string name;         // "layers.N." or, for the DSpark drafter's blocks, "mtp.N."
     int n_exp = 0, k_exp = 0; // routed experts, and how many a token takes (the drafter's: 128, 3)
     bool mtp = false;         // a DSpark block (index stage = il - n_layers)
+    bool dense_ffn = false;   // (v32) a leading dense block: plain MLP in the shared-expert slots, no router
     bool kv_src = false, ix_src = false, owns_k = false, cand_src = false, uses_cand = false;
     int src = -1;      // the kv source whose compressed KV this layer reads (index into Impl::srcs)
     int ik_src = -1;   // the kv source whose index keys its indexer reads
@@ -2860,7 +2870,7 @@ struct Model::Impl {
             // indexer's single-level global token top-k (2048). The v32 attention branch runs it;
             // DSpark/Engram/vision stay off for it in this build, and the chunked prompt path keeps
             // the window ordering (prefill_chunk 0), which is correct if slower.
-            if (g.hd != 576 || g.ix_hd != 128 || g.k_exp > 8 || g.hc != 0 || g.win != 0 ||
+            if (g.hd != 576 || g.ix_hd != 128 || g.k_exp > 8 || g.hc != 1 || g.win != 0 ||
                 g.o_lora != 0 || g.o_groups != 1 || (int) g.ratios.size() < g.nl) {
                 err = "V3.2 geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
                       std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) +
@@ -2994,6 +3004,7 @@ struct Model::Impl {
 #endif
         const int rule_chunk = prefill_chunk_default(own_default, gpu_expert_share(), gguf_copy, file_experts, hip_build, vmin_bytes, kVlRows, multi_tp, defaults_026());
         chunk = prompt_par ? (o.prefill_chunk >= 0 ? o.prefill_chunk : rule_chunk) : 0;
+        if (g.variant == 1) chunk = 0;   // (v32) the chunk path keeps V4.1's attention; prompts run in windows
         if (prompt_par && o.prefill_chunk < 0 && rule_chunk == 4096 && gguf_copy)
             std::fprintf(stderr, "ds4: prompts in chunks of 4096 tokens (the experts are copied into RAM, %.0f GiB of graphics memory; --prefill-chunk N changes it)\n",
                          (double) vmin_bytes / (double) (1ull << 30));
@@ -3075,6 +3086,10 @@ struct Model::Impl {
                 return false;
             }
             l.k_exp = l.mtp ? g.d_k : g.k_exp;
+            // (v32) a leading dense block: no routed experts, its MLP rides the shared-expert
+            // slots (ffn.shared_experts.w{1,3,2}); n_exp 0 marks it through the forward paths
+            l.dense_ffn = g.variant == 1 && !l.mtp && il < g.n_dense;
+            if (l.dense_ffn) l.n_exp = 0;
             if (!l.mtp) {   // experts a word takes: --experts N / the faster-mode rule (ds4_experts_rule.hpp), DS4_TOPK=N over both (a test)
                 if (il == 0) {
                     uint64_t vram_all = 0;
@@ -3136,6 +3151,7 @@ struct Model::Impl {
             }
             auto eg = std::find(g.eg_layers.begin(), g.eg_layers.end(), il);
             if (eg != g.eg_layers.end()) l.eg = (int) (eg - g.eg_layers.begin());
+            if (l.dense_ffn) continue;   // (v32) no routed experts: nothing to lay out
             if (!expert_layout(l, err)) return false;
         }
 
@@ -3431,7 +3447,12 @@ struct Model::Impl {
                       dalloc(d, d.rw, W * kPicks, err) &&
                       dalloc(d, d.ridx, W * kPicks, err) && dalloc(d, d.ridx_a, 2 * kPicks, err) && dalloc(d, d.rw_a, 2 * kPicks, err) &&
                       dalloc(d, d.moe_out, W * D, err) &&
-                      dalloc(d, d.sg, W * g.ff, err) && dalloc(d, d.su, W * g.ff, err) && dalloc(d, d.sh, W * g.ff, err) &&
+                      dalloc(d, d.lat32, W * g.heads * 512, err) &&   // (v32) the attention's latent rows
+                      // (v32) a dense block's FFN is wider than the experts' (intermediate_size):
+                      // sg/su/sh sized by whichever this model has
+                      dalloc(d, d.sg, W * std::max(g.ff, g.ff_dense), err) &&
+                      dalloc(d, d.su, W * std::max(g.ff, g.ff_dense), err) &&
+                      dalloc(d, d.sh, W * std::max(g.ff, g.ff_dense), err) &&
                       dalloc(d, d.sh_out, W * D, err) && dalloc(d, d.cpu_part, W * D, err) &&
                       dalloc(d, d.freqs_win, 64, err) && dalloc(d, d.freqs_comp, 64, err) &&
                       dalloc(d, d.topk, W * topk_stride(), err) && dalloc(d, d.cand, W * cand_stride(), err) &&
@@ -3915,7 +3936,7 @@ struct Model::Impl {
                 if (all_flow && std::getenv("DS4_CHUNK_MIN") == nullptr) chunk_min = kFlowChunkMin;
             }
             for (Layer& l : L) {
-                if (l.mtp) continue;
+                if (l.mtp || l.dense_ffn) continue;   // (v32 dense: no experts to plan)
                 for (int m = 0; m < l.nm; ++m) {   // (each member its own: the flow's members decide them each)
                     Layer& x = member(l, m);
                     if (!halloc(x.vs_pin, (size_t) l.n_exp, err)) return false;
@@ -5361,11 +5382,12 @@ struct Model::Impl {
                           (l.ahn == 0 || mat(d, A + "wo", l.wo, err, acct, ha, na, true)) &&
                           (l.ahn == 0 || mat(d, A + "wkv_b", l.wkv_b, err, acct, ha, na, true)) &&
                           f32(d, A + "q_norm.weight", l.q_norm, err, acct, (size_t) g.q_lora) &&
-                          f32(d, A + "kv_norm.weight", l.kv_norm, err, acct, (size_t) g.hd) &&
+                          f32(d, A + "kv_norm.weight", l.kv_norm, err, acct, (size_t) (g.variant == 1 ? g.hd - g.rd : g.hd)) &&
                           f32(d, P + "attn_norm.weight", l.attn_norm, err, acct, (size_t) g.dim) &&
                           f32(d, P + "ffn_norm.weight", l.ffn_norm, err, acct, (size_t) g.dim) &&
-                          f32(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
-                          f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
+                          (l.dense_ffn ||
+                           (f32(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
+                            f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp))) &&
                           mat(d, P + "ffn.shared_experts.w1", l.s1, err, acct, mi, nm, true, l.il % nm) &&
                           mat(d, P + "ffn.shared_experts.w2", l.s2, err, acct, mi, nm, false, l.il % nm) &&
                           mat(d, P + "ffn.shared_experts.w3", l.s3, err, acct, mi, nm, true, l.il % nm);
@@ -6718,7 +6740,10 @@ struct Model::Impl {
     }
 
     bool load_experts(std::string& err) {
-        if (!L.empty() && L[0].lay.fmt == gg::kFmtMXFP4) return load_experts_mx(err);
+        // (v32: the leading dense blocks carry no experts - L[0] is not a witness of the pack's kind)
+        bool mx = false;
+        for (const Layer& l : L) mx = mx || l.lay.fmt == gg::kFmtMXFP4;
+        if (mx) return load_experts_mx(err);
         // every expert's region, in file order, by a few threads; VRAM ones through a pinned staging blob.  In place
         // (file_experts) the CPU lane's experts are not copied: the most-routed of them (the profile's share of their
         // layer) are read once, up to warm_bytes, so the page cache starts with them, and the VRAM ones' pages are
@@ -12049,8 +12074,9 @@ struct Model::Impl {
         if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
                          !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
             return false;
-        if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
-        if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
+        // (v32 has no compressor: every layer's full KV is its own latent rows)
+        if (l.kv_src && g.variant != 1 && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
+        if (l.kv_src && g.variant != 1 && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
         prof_mark(d, 6);
         const bool snap = !kv_only && wp.snap_n > 0 && mi == 0;
         if (!kv_only) {
@@ -12284,13 +12310,36 @@ struct Model::Impl {
 #endif
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        if (l.dense_ffn) {   // (v32) a leading dense block: its MLP rides the shared-expert slots, done.
+            // The chunk buffers are sized by the experts' FFN, so the wider dense FFN (intermediate_size)
+            // runs in slabs of what fits: the shared-expert scratch sg/su/sh16 reused a slab at a time.
+            const int DF = l.s1.n, slab = std::max(1, std::min(T, (int) ((size_t) FF * (size_t) c.C / (size_t) DF)));
+            for (int t0 = 0; t0 < T; t0 += slab) {
+                const int n = std::min(slab, T - t0);
+                if (!gemm(d, c, l.s1, c.x16 + (size_t) t0 * D, D, n, c.sg, DF, 0.0f, err) ||
+                    !gemm(d, c, l.s3, c.x16 + (size_t) t0 * D, D, n, c.su, DF, 0.0f, err))
+                    return false;
+                swiglu(c.sg, c.su, n * DF, g.lim, c.sg, s);
+                x3::rows_f16(c.sg, DF, nullptr, n, DF, c.sh16, s);
+                if (!gemm(d, c, l.s2, c.sh16, DF, n, c.acc + (size_t) t0 * D, D, t0 == 0 ? 0.0f : 1.0f, err))
+                    return false;
+            }
+            hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+            CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            return true;
+        }
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
-            VlBits vb;
-            const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
-            route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
-                  c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
+            if (g.variant == 1) {   // V3.2: sigmoid scores, noaux_tc bias, renormalised weights
+                route_sig(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
+                          c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s);
+            } else {
+                VlBits vb;
+                const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
+                route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
+                      c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
+            }
         }
         const int n_vs = L0.pv_n + (int) L0.host_list.size();
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
@@ -13880,7 +13929,9 @@ struct Model::Impl {
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows, and the
         //  host-routed path's sums for them were not its own decode's; Project Maya #611)
-        wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
+        // (v32) the publish path is the V4.1 router's (sqrt-softplus, the mailbox's plan); the V3.2
+        // decode stays on the host-routed path, where route_sig gives its sigmoid-noaux semantics
+        wp.async = g.variant != 1 && (par || (!sync_decode && (T <= async_max_t || wp.nrow > 0)));
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
@@ -14567,8 +14618,11 @@ struct Model::Impl {
                 // qk_head_dim**-0.5 * yarn mscale^2: 192 (128 nope + 64 rope) and factor 32 for
                 // Xing4.1 -> 0.13086.
                 const float ms = (float) (g.factor > 1.0 ? 0.1 * std::log(g.factor) + 1.0 : 1.0);
+                // the softmax-weighted latent rows (512 a head) land in d.lat32, then each
+                // head's W_UV turns them into the [heads*128] v rows at o_r (its window row's place)
                 sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, nullptr, NHL, HD, T,
-                            (float) (std::pow(192.0, -0.5) * (double) ms * ms), o_r, s, ckv_fmt, 0, nullptr);
+                            (float) (std::pow(192.0, -0.5) * (double) ms * ms), d.lat32, s, ckv_fmt, 0, nullptr);
+                v32_output((const uint16_t*) l.wkv_b.raw, d.lat32, NHL, T, o_r, HQ, s);
             } else {
                 sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                             1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
@@ -14777,8 +14831,9 @@ struct Model::Impl {
             int nj = 0;
             j[nj++] = job(l.wq_a, d.x, d.qr, T, D, g.q_lora);
             j[nj++] = job(l.wkv, d.x, d.kvr, T, D, HD);
-            if (l.kv_src) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
-            if (l.kv_src && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
+            // (v32 has no compressor: every layer's full KV is its own latent rows)
+            if (l.kv_src && g.variant != 1) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
+            if (l.kv_src && g.variant != 1 && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
             if (!mv_n(d, j, nj, err)) return false;
         }
         dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
@@ -14830,7 +14885,7 @@ struct Model::Impl {
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
         if (NHL > 0) {
-            if (g.variant == 1) {   // V3.2: one plain o_proj
+            if (g.variant == 1) {   // V3.2: one plain o_proj over the [heads*128] v rows
                 if (!mv(d, {job(l.wo, d.o, d.ao, T, HQ, D)}, err)) return false;
             } else {
                 x3::MvJob j[16];
@@ -14864,6 +14919,17 @@ struct Model::Impl {
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
         dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
+        if (l.dense_ffn) {   // (v32) a leading dense block: its MLP rides the shared-expert slots, done
+            const int DF = l.s1.n;   // the matrices carry the width (intermediate_size)
+            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, DF), job(l.s3, d.x, d.su, T, D, DF)}, err)) return false;
+            swiglu(d.sg, d.su, T * DF, g.lim, d.sh, s);
+            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, DF, D)}, err)) return false;
+            hc_post(d.sh_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            std::swap(d.h, d.h2);
+            if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);
+            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            return true;
+        }
         if (wp.async) {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
@@ -15076,8 +15142,11 @@ struct Model::Impl {
         gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
         VlBits vb = {};
         vb.w[0] = l.mtp ? 0u : wp.vl;
-        route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
-              vb.w[0] != 0 ? &vb : nullptr);
+        if (g.variant == 1)   // V3.2: sigmoid scores, noaux_tc bias, renormalised weights
+            route_sig(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s);
+        else
+            route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
+                  vb.w[0] != 0 ? &vb : nullptr);
         CK(cudaMemcpyAsync(h_idx, d.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(h_w, d.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(h_x, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));

@@ -529,6 +529,13 @@ const std::unordered_map<std::string, std::string>& layer_tensor_map() {
         {"attn_kv_a_norm.weight", "attn.kv_norm.weight"},
         {"attn_output_a.weight", "attn.wo_a.slice"},
         {"attn_output_b.weight", "attn.wo_b.weight"},
+        // a converted V3.2 GGUF's spellings (x41_convert's llama.cpp names)
+        {"attn_output.weight", "attn.wo.weight"},
+        {"attn_kv_b.weight", "attn.wkv_b.weight"},
+        {"attn_indexer_attn_q_b.weight", "attn.indexer.wq_b.weight"},
+        {"attn_indexer_attn_k.weight", "attn.indexer.wk.weight"},
+        {"attn_indexer_k_norm.weight", "attn.indexer.k_norm.weight"},
+        {"attn_indexer_proj.weight", "attn.indexer.weights_proj.weight"},
         {"attn_compressor_kv.weight", "attn.compressor.wkv.weight"},
         {"attn_compressor_gate.weight", "attn.compressor.wgate.weight"},
         {"attn_compressor_norm.weight", "attn.compressor.norm.weight"},
@@ -1743,6 +1750,12 @@ bool load_direct_gguf(const DirectLoadRequest& req, DirectPackData& out, std::st
     out.kv["format"] = "gguf";
     out.kv["model_dir"] = out.model_dir;
     out.kv["vocab_size"] = std::to_string(vocab);
+    // A converted V3.2 (Xing4.1) GGUF carries these under the arch namespace; the bare
+    // un-prefixed spellings are accepted as aliases for hand-written files.
+    set_i("variant", "variant", 0);
+    if (!kv.count("deepseek41.variant") && kv.count("variant"))
+        out.kv["variant"] = std::to_string(kv.at("variant").as_i64());
+    set_i("trunk_layers", "trunk_layers", -1);   // (-1: not stated; Geo falls back to block_count)
     set_i("hidden_size", "embedding_length", 5120);
     set_i("num_hidden_layers", "block_count", 40);
     set_i("num_attention_heads", "attention.head_count", 64);
@@ -1754,6 +1767,8 @@ bool load_direct_gguf(const DirectLoadRequest& req, DirectPackData& out, std::st
     set_i("n_routed_experts", "expert_count", 384);
     set_i("num_experts_per_tok", "expert_used_count", 6);
     set_i("moe_intermediate_size", "expert_feed_forward_length", 2304);
+    set_i("intermediate_size", "feed_forward_length", 0);   // (v32) a dense block's FFN width
+    set_i("first_k_dense_replace", "leading_dense_block_count", 0);   // (v32) the leading dense blocks
     set_i("sliding_window", "attention.sliding_window", 128);
     set_i("hc_mult", "hyper_connection.count", 4);
     set_i("hc_sinkhorn_iters", "hyper_connection.sinkhorn_iterations", 20);
@@ -1788,6 +1803,22 @@ bool load_direct_gguf(const DirectLoadRequest& req, DirectPackData& out, std::st
         out.kv["swiglu_limit"] = fmt_double(cl->fv[0]);
     } else {
         out.kv["swiglu_limit"] = "10.0";
+    }
+
+    // A V3.2 GGUF (a converted Xing4.1) carries none of the hyper-connection / window /
+    // candidate keys, so the V4.1 defaults above would mis-shape it: the geometry check
+    // rejects hc!=0, and a swiglu clamp of 10 bends DeepSeek-V3.2's unclamped SwiGLU.
+    // Force the V3.2 shape wherever the variant says so (mirrors load_v32_config).
+    if (out.kv["variant"] == "1") {
+        out.kv["hc_mult"] = "0";
+        out.kv["hc_sinkhorn_iters"] = "0";
+        out.kv["sliding_window"] = "0";
+        out.kv["o_lora_rank"] = "0";
+        out.kv["o_groups"] = "1";
+        out.kv["candidate_source_layer_id"] = "-1";
+        out.kv["candidate_topk_blocks"] = "0";
+        out.kv["candidate_block_size"] = "1";
+        if (!kv_get_alias(kv, arch, "swiglu_clamp_exp")) out.kv["swiglu_limit"] = "0";
     }
 
     set_iv("compress_ratios", "attention.compress_ratios");
