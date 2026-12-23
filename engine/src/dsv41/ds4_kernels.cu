@@ -839,14 +839,17 @@ constexpr int kAttTile = 64;
 // kContig: query t's selected rows are ckv's rows t * sel_stride .. (the scratch of rows decoded once a query) - read
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the
 // arithmetic the same
-template <bool kContig, int kPre = 0>
+// KD: a row's width (the dot's K dimension); VD <= KD: the output reads the row's first VD values as V (V3.2's
+// 512-value latent with a 64-wide rotated tail: KD 576, VD 512, and sink == nullptr: no learned sink).
+template <bool kContig, int KD = 512, int VD = 512, int kPre = 0>
 __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __restrict__ q,
                                                                const uint16_t* __restrict__ win,
                                                                const uint16_t* __restrict__ ckv,
                                                                const int* __restrict__ sel, int sel_stride,
                                                                AttnRows ar, const float* __restrict__ sink, int heads,
                                                                int d, float scale, float* __restrict__ out) {
-    // d == 512: a thread owns 2 output values, a lane 16 of a row's dot
+    // 512: a thread owns 2 output values, a lane 16 of a row's dot; 576: a lane 18, and the last
+    // 64 values (VD .. KD) only play into the dot
     const int h = blockIdx.x, t = blockIdx.y;
     int n_win, n_sel, w0;
     if (ar.gen) {
@@ -860,18 +863,19 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     }
     const uint16_t* wbase = win + (size_t) w0 * d;
     const int* sl = sel + (size_t) t * sel_stride;
-    __shared__ float qs[512];
+    __shared__ float qs[KD];
     __shared__ float sc[kAttTile];
     __shared__ const uint16_t* rows[kAttTile];
     __shared__ float m_run_s, tile_scale_s, den_s;
-    for (int i = threadIdx.x; i < d; i += blockDim.x) qs[i] = q[((size_t) t * heads + h) * d + i];
+    for (int i = threadIdx.x; i < KD; i += blockDim.x) qs[i] = q[((size_t) t * heads + h) * KD + i];
     if (threadIdx.x == 0) {
         m_run_s = -1e30f;
         den_s = 0.0f;
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-    float o0 = 0.0f, o1 = 0.0f;
+    float o[2];
+    o[0] = o[1] = 0.0f;
     const int total = n_win + n_sel;
     for (int t0 = 0; t0 < total; t0 += kAttTile) {
         const int nt = min(kAttTile, total - t0);
@@ -921,6 +925,15 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
                 for (int x = 0; x < 8; ++x) s += qs[lane * 16 + x] * bf16f(pa[x]);
 #pragma unroll
                 for (int x = 0; x < 8; ++x) s += qs[lane * 16 + 8 + x] * bf16f(pb[x]);
+                if (KD > 512) {   // the rotated tail (V3.2): values 512 .. KD, two at a time
+                    const uint32_t* tail = (const uint32_t*) (rr + 512);
+                    const uint32_t qt = *(const uint32_t*) (qs + 512 + lane * 2 - 0);   // (lane*2 < 64)
+                    const int nv = (KD - 512) / 2;
+                    if (lane < nv) {
+                        s += bf16f((uint16_t) (qt & 0xffffu)) * bf16f((uint16_t) (tail[lane] & 0xffffu));
+                        s += bf16f((uint16_t) (qt >> 16)) * bf16f((uint16_t) (tail[lane] >> 16));
+                    }
+                }
                 s = warp_sum(s);
                 if (lane == 0) sc[jj] = s * scale;
             }
@@ -947,29 +960,29 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
         }
         __syncthreads();
         const float cs = tile_scale_s;
-        o0 *= cs;
-        o1 *= cs;
-        const int c = threadIdx.x * 2;
+        o[0] *= cs;
+        o[1] *= cs;
+        const int c = threadIdx.x * 2;   // VD == 512 <= KD: a thread owns 2 output values
         if (kContig && kPre > 0) {   // (eight rows' loads at once)
 #pragma unroll 8
             for (int j = 0; j < nt; ++j) {
                 const uint32_t pr = *(const uint32_t*) (rows[j] + c);
-                o0 += sc[j] * bf16f((uint16_t) (pr & 0xffffu));
-                o1 += sc[j] * bf16f((uint16_t) (pr >> 16));
+                o[0] += sc[j] * bf16f((uint16_t) (pr & 0xffffu));
+                o[1] += sc[j] * bf16f((uint16_t) (pr >> 16));
             }
         } else
             for (int j = 0; j < nt; ++j) {
                 const uint32_t pr = *(const uint32_t*) (rows[j] + c);
-                o0 += sc[j] * bf16f((uint16_t) (pr & 0xffffu));
-                o1 += sc[j] * bf16f((uint16_t) (pr >> 16));
+                o[0] += sc[j] * bf16f((uint16_t) (pr & 0xffffu));
+                o[1] += sc[j] * bf16f((uint16_t) (pr >> 16));
             }
         __syncthreads();
     }
-    const float den = den_s + expf(sink[h] - m_run_s);
+    const float den = den_s + (sink != nullptr ? expf(sink[h] - m_run_s) : 0.0f);
     const int c = threadIdx.x * 2;
-    float* ov = out + ((size_t) t * heads + h) * d;
-    ov[c] = o0 / den;
-    ov[c + 1] = o1 / den;
+    float* ov = out + ((size_t) t * heads + h) * VD;
+    if (c < VD) ov[c] = o[0] / den;
+    if (c + 1 < VD) ov[c + 1] = o[1] / den;
 }
 
 // ---------------------------------------------------------------- sparse attention over the packed compressed rows
@@ -2435,6 +2448,29 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
     if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
 
+// V3.2's absorb (see ds4_kernels.cuh): a block a (head, query).  A thread r < 512 in two passes of
+// 256: dot(q_nope[128], the head block's column r), a lane 4 of the 128 summed by warp_sum with
+// its 8 lanes... simplest correct shape: thread r owns output r, walks all 128 j itself (the
+// column reads stride 512*2 B - uncoalesced; this runs once a layer a window, not the hot path).
+__global__ void __launch_bounds__(kThreads) v32_absorb_kernel(const uint16_t* __restrict__ wkv,
+                                                              const float* __restrict__ q_in, int heads,
+                                                              float* __restrict__ q_out) {
+    const int h = blockIdx.x, t = blockIdx.y;
+    const float* qi = q_in + ((size_t) t * heads + h) * 192;
+    float* qo = q_out + ((size_t) t * heads + h) * 576;
+    const uint16_t* wcol = wkv + (size_t) h * 128 * 512;
+    for (int r = threadIdx.x; r < 512; r += kThreads) {
+        float s = 0.0f;
+        for (int j = 0; j < 128; ++j) s += qi[j] * bf16f(wcol[(size_t) j * 512 + r]);
+        qo[r] = s;
+    }
+    for (int c = threadIdx.x * 2; c < 64; c += kThreads * 2)   // the rope tail, a 32-bit word a thread
+        ((uint32_t*) (qo + 512))[c >> 1] = ((const uint32_t*) (qi + 128))[c >> 1];
+}
+void v32_absorb(const uint16_t* wkv, const float* q_in, int heads, int T, float* q_out, cudaStream_t s) {
+    if (T > 0) strata_ds4_launch(v32_absorb_kernel, dim3(heads, T), kThreads, 0, s, wkv, q_in, heads, q_out);
+}
+
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl, const VlBits* vl) {
     static const VlBits none = {};
@@ -2536,7 +2572,7 @@ static int sm_count() {
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
-    if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
+    if ((d != 512 && d != 576) || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
         return;
     }
@@ -2546,8 +2582,14 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         return;
 #endif
     if (ckv_fmt == kKvBf16) {
-        strata_ds4_launch(sparse_attn_kernel<false>, dim3(heads, T), kThreads, 0, s, q, win, (const uint16_t*) ckv, sel, sel_stride, a,
-                                                                       sink, heads, d, scale, out);
+        // 576 (V3.2: the 512 latent plus the 64-value rotated tail, no learned sink) takes the scalar kernel
+        // on its own shape; the packed/staged paths below stay 512's.
+        if (d == 576)
+            strata_ds4_launch(sparse_attn_kernel<false, 576, 512>, dim3(heads, T), kThreads, 0, s, q, win,
+                              (const uint16_t*) ckv, sel, sel_stride, a, sink, heads, d, scale, out);
+        else
+            strata_ds4_launch(sparse_attn_kernel<false>, dim3(heads, T), kThreads, 0, s, q, win, (const uint16_t*) ckv, sel, sel_stride, a,
+                                                                           sink, heads, d, scale, out);
         return;
     }
     // a decode step / short verify window of packed rows: the split-KV kernel (Strata's CUDA lab, ds4_attn_split.cuh; 2.9x at
@@ -2577,11 +2619,11 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                                                                                scr->cap, scr->rows);
 #if !defined(STRATA_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
-            strata_ds4_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+            strata_ds4_launch(sparse_attn_kernel<true, 512, 512, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                                                                              heads, d, scale, out);
         else
 #endif
-            strata_ds4_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+            strata_ds4_launch(sparse_attn_kernel<true, 512, 512, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                                                                              heads, d, scale, out);
         return;
     }

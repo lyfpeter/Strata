@@ -99,6 +99,11 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 /// inference computes them (linear(x.float(), weight.float())) - a warp a row, the same summing order for any T, so
 /// the token, window and chunk paths get the same bits.
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+/// V3.2 (Xing4.1) MLA absorb: q_abs[t][h][0..512) = q_nope[t][h][0..128) . W_UK[h] (wkv's BF16 rows
+/// [heads*128, 512], head h at h*128), q_abs[t][h][512..576) = q_pe[t][h][0..64) verbatim.  q_in rows are
+/// heads*192 (the head's nope then its rope part); q_out rows heads*576.  A warp an output value of the
+/// dots, each lane 16 of the 128; the rope part copied two at a time.
+void v32_absorb(const uint16_t* wkv, const float* q_in, int heads, int T, float* q_out, cudaStream_t s);
 
 /// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows
