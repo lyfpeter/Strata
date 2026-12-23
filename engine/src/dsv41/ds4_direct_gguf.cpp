@@ -12,6 +12,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <functional>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -535,6 +536,38 @@ const std::unordered_map<std::string, std::string>& layer_tensor_map() {
         {"indexer.attn_k.weight", "attn.indexer.wk.weight"},
         {"indexer.k_norm.weight", "attn.indexer.k_norm.weight"},
         {"indexer.proj.weight", "attn.indexer.weights_proj.weight"},
+        // DeepSeek-V3.2 style HF checkpoints (Xing4.1-Preview): transformers' own names for the
+        // same projections, plus the V3.2-only pieces (plain o_proj, kernel-less indexer k_norm
+        // bias, MoE HF names, and the MTP layer's enorm/hnorm/eh_proj/shared_head.norm).
+        {"self_attn.indexer.wq_b.weight", "attn.indexer.wq_b.weight"},
+        {"self_attn.indexer.wk.weight", "attn.indexer.wk.weight"},
+        {"self_attn.indexer.k_norm.weight", "attn.indexer.k_norm.weight"},
+        {"self_attn.indexer.k_norm.bias", "attn.indexer.k_norm.bias"},
+        {"self_attn.indexer.weights_proj.weight", "attn.indexer.weights_proj.weight"},
+        {"self_attn.q_a_proj.weight", "attn.wq_a.weight"},
+        {"self_attn.q_a_layernorm.weight", "attn.q_norm.weight"},
+        {"self_attn.q_b_proj.weight", "attn.wq_b.weight"},
+        {"self_attn.kv_a_proj_with_mqa.weight", "attn.wkv.weight"},
+        {"self_attn.kv_a_layernorm.weight", "attn.kv_norm.weight"},
+        {"self_attn.kv_b_proj.weight", "attn.wkv_b.weight"},
+        {"self_attn.o_proj.weight", "attn.wo.weight"},
+        {"self_attn.q_proj.weight", "attn.wq.weight"},
+        {"mlp.down_proj.weight", "ffn_down.weight"},
+        {"mlp.gate_proj.weight", "ffn_gate.weight"},
+        {"mlp.up_proj.weight", "ffn_up.weight"},
+        {"mlp.gate.weight", "ffn.gate.weight"},
+        {"mlp.gate.e_score_correction_bias", "ffn.gate.bias"},   // HF's nested router name (Xing4.1)
+        {"mlp.e_score_correction_bias", "ffn.gate.bias"},
+        {"mlp.experts.down_proj.weight", "ffn.experts.w2"},
+        {"mlp.experts.gate_proj.weight", "ffn.experts.w1"},
+        {"mlp.experts.up_proj.weight", "ffn.experts.w3"},
+        {"mlp.shared_experts.down_proj.weight", "ffn.shared_experts.w2.weight"},
+        {"mlp.shared_experts.gate_proj.weight", "ffn.shared_experts.w1.weight"},
+        {"mlp.shared_experts.up_proj.weight", "ffn.shared_experts.w3.weight"},
+        {"enorm.weight", "enorm.weight"},
+        {"hnorm.weight", "hnorm.weight"},
+        {"eh_proj.weight", "eh_proj.weight"},
+        {"shared_head.norm.weight", "shared_head.norm.weight"},
         {"hc_attn_fn.weight", "hc_attn_fn"},
         {"hc_attn_base.weight", "hc_attn_base"},
         {"hc_attn_scale.weight", "hc_attn_scale"},
@@ -743,18 +776,18 @@ bool discover_model_shards(const std::string& model_path, std::vector<std::strin
         for (const auto& ent : fs::directory_iterator(p, ec)) {
             if (!ent.is_regular_file()) continue;
             const std::string fn = ent.path().filename().string();
-            if (ends_with(fn, ".gguf")) out_paths.push_back(ent.path().string());
+            if (ends_with(fn, ".gguf") || ends_with(fn, ".safetensors")) out_paths.push_back(ent.path().string());
         }
         std::sort(out_paths.begin(), out_paths.end());
         if (out_paths.empty()) {
-            err = model_path + ": no .gguf files found in directory";
+            err = model_path + ": no .gguf or .safetensors files found in directory";
             return false;
         }
         return true;
     }
     model_dir = p.parent_path().string();
     const std::string fname = p.filename().string();
-    static const std::regex kSplitRe(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)");
+    static const std::regex kSplitRe(R"(^(.*)-(\d{5})-of-(\d{5})\.(gguf|safetensors)$)");
     std::smatch m;
     if (std::regex_match(fname, m, kSplitRe)) {
         const std::string prefix = m[1].str();
@@ -762,7 +795,7 @@ bool discover_model_shards(const std::string& model_path, std::vector<std::strin
         if (total > 1 && total <= 256) {
             for (int i = 1; i <= total; ++i) {
                 char buf[32];
-                std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", i, total);
+                std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.%s", i, total, m[4].str().c_str());
                 fs::path cand = p.parent_path() / (prefix + buf);
                 if (fs::is_regular_file(cand, ec)) out_paths.push_back(cand.string());
             }
@@ -770,6 +803,304 @@ bool discover_model_shards(const std::string& model_path, std::vector<std::strin
         }
     }
     out_paths.push_back(p.string());
+    return true;
+}
+
+// ---- DeepSeek-V3.2 style HF safetensors main-model loader (Xing4.1-Preview et al) ----
+// A directory (or any shard) of model-NNNNN-of-NNNNN.safetensors plus config.json. The tensors
+// keep transformers' own names (model.layers.N.self_attn.*, mlp.*, model.embed_tokens, lm_head);
+// layer_tensor_map() has that name family. Geometry comes from config.json, not GGUF kv: the
+// V3.2 checkpoint carries none of the V4.1-Flash compression structure (no sliding_window /
+// compress_ratios / candidate_*), and the config's presence of index_topk is what makes v32.
+
+bool parse_json_config(const std::string& path, std::unordered_map<std::string, GgufVal>& out,
+                       std::string& err) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = path + ": cannot open config.json";
+        return false;
+    }
+    std::string json;
+    char buf[65536];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) json.append(buf, n);
+    std::fclose(f);
+
+    // A tiny recursive walker over the same JsonCursor: flat top-level fields only; rope_scaling's
+    // nested object is read for the four numbers the geometry needs.
+    JsonCursor c{json, 0};
+    std::function<bool(JsonCursor&, GgufVal&, int)> read_val = [&](JsonCursor& cs, GgufVal& v, int depth) -> bool {
+        cs.ws();
+        if (cs.i >= json.size()) return false;
+        const char ch = json[cs.i];
+        if (ch == '"') {
+            if (!cs.str(v.s)) return false;
+            v.type = ValType::STRING;
+            return true;
+        }
+        if (ch == '{') {
+            ++cs.i;
+            if (depth > 4) return false;
+            if (cs.eat('}')) return true;
+            for (;;) {
+                std::string k;
+                if (!cs.str(k) || !cs.eat(':')) return false;
+                GgufVal sub;
+                if (!read_val(cs, sub, depth + 1)) return false;
+                v.sv.push_back(k);
+                v.iv.push_back(0);
+                // remember numbers under rope_scaling.* by their full flattened key
+                if (sub.type == ValType::F64 || sub.type == ValType::I64) {
+                    GgufVal flat = sub;
+                    out["#" + k] = flat;
+                }
+                if (cs.eat(',')) continue;
+                return cs.eat('}');
+            }
+        }
+        if (ch == '[') {
+            ++cs.i;
+            v.type = ValType::ARRAY;
+            if (cs.eat(']')) return true;
+            for (;;) {
+                GgufVal sub;
+                if (!read_val(cs, sub, depth + 1)) return false;
+                if (sub.type == ValType::STRING) v.sv.push_back(sub.s);
+                else if (sub.type == ValType::I64) v.iv.push_back(sub.i);
+                else if (sub.type == ValType::F64) v.fv.push_back(sub.f);
+                if (cs.eat(',')) continue;
+                return cs.eat(']');
+            }
+        }
+        // number / true / false / null
+        size_t s0 = cs.i;
+        while (cs.i < json.size() && json[cs.i] != ',' && json[cs.i] != '}' && json[cs.i] != ']' &&
+               json[cs.i] != ' ' && json[cs.i] != '\t' && json[cs.i] != '\r' && json[cs.i] != '\n')
+            ++cs.i;
+        const std::string tok = json.substr(s0, cs.i - s0);
+        if (tok == "true" || tok == "false") {
+            v.type = ValType::BOOL;
+            v.i = tok == "true" ? 1 : 0;
+            return true;
+        }
+        if (tok == "null") {
+            v.type = ValType::I64;
+            return true;
+        }
+        if (tok.find('.') == std::string::npos && tok.find('e') == std::string::npos &&
+            tok.find('E') == std::string::npos) {
+            v.type = ValType::I64;
+            v.i = strtoll(tok.c_str(), nullptr, 10);
+        } else {
+            v.type = ValType::F64;
+            v.f = strtod(tok.c_str(), nullptr);
+        }
+        return !tok.empty();
+    };
+    if (!c.eat('{')) {
+        err = path + ": malformed config.json";
+        return false;
+    }
+    if (c.eat('}')) return true;
+    std::string key_pending;
+    for (;;) {
+        std::string k;
+        if (!c.str(k) || !c.eat(':')) {
+            err = path + ": malformed config.json key";
+            return false;
+        }
+        GgufVal v;
+        if (!read_val(c, v, 0)) {
+            err = path + ": malformed config.json value at " + k;
+            return false;
+        }
+        out[k] = v;
+        if (c.eat(',')) continue;
+        if (!c.eat('}')) {
+            err = path + ": unclosed config.json";
+            return false;
+        }
+        break;
+    }
+    // re-key the flattened rope_scaling numbers picked up by read_val ("#factor" etc.) onto
+    // rope_scaling.<name>, clearing them for the next call
+    const char* rn[] = {"factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim",
+                        "original_max_position_embeddings", "type"};
+    for (const char* nm : rn) {
+        auto it = out.find(std::string("#") + nm);
+        if (it != out.end()) {
+            GgufVal v = it->second;
+            out.erase(it);
+            out[std::string("rope_scaling.") + nm] = std::move(v);
+        }
+    }
+    return true;
+}
+
+// Xing4.1-Preview's own k_norm carries a bias (HF LayerNorm), unlike V4.1's weight-only k_norm;
+// both files are F32 and both are read by the same norm finish() path once the bias is folded.
+bool sf_dtype_to_gguf(const std::string& dt, uint32_t& type) {
+    if (dt == "BF16") type = 30;
+    else if (dt == "F32") type = 0;
+    else if (dt == "F16") type = 1;
+    else if (dt == "F8_E4M3" || dt == "U8") type = 43;   // (MXFP8 payload rows; scale rows carry their own suffix below)
+    else return false;
+    return true;
+}
+
+bool register_safetensors_shard(const std::string& path, int fi, DirectPackData& out, std::string& err) {
+    uint64_t data_base = 0, file_size = 0;
+    std::vector<SfTensor> tensors;
+    if (!parse_safetensors_header(path, data_base, file_size, tensors, err)) return false;
+    const auto& lmap = layer_tensor_map();
+    static const std::unordered_map<std::string, std::string> kGlobal = {
+        {"model.embed_tokens.weight", "embed.weight"},
+        {"model.norm.weight", "norm.weight"},
+        {"lm_head.weight", "head.weight"},
+        {"embed_tokens.weight", "embed.weight"},
+        {"norm.weight", "norm.weight"},
+    };
+    static const std::regex kLayerRe(R"(^model\.layers\.(\d+)\.(.+)$)");
+    for (const auto& st : tensors) {
+        uint32_t ty = 0;
+        if (!sf_dtype_to_gguf(st.dtype, ty)) continue;   // anything else (scales, metadata) is not ours yet
+        std::string ck;
+        std::smatch m;
+        if (std::regex_match(st.name, m, kLayerRe)) {
+            const auto it = lmap.find(m[2].str());
+            if (it == lmap.end()) continue;
+            ck = "layers." + m[1].str() + "." + it->second;
+        } else {
+            const auto it = kGlobal.find(st.name);
+            if (it == kGlobal.end()) continue;
+            ck = it->second;
+        }
+        if (ck.find(".ffn.experts.") != std::string::npos) {
+            // HF ships 3D [n_experts, ff, dim]; split per expert like the GGUF path
+            if (st.shape.size() != 3 || st.shape[0] <= 0) {
+                err = path + ": " + st.name + " expected 3D expert tensor";
+                return false;
+            }
+            const int64_t n_exp = st.shape[0];
+            const uint64_t elems = static_cast<uint64_t>(st.shape[0]) * static_cast<uint64_t>(st.shape[1]) *
+                                   static_cast<uint64_t>(st.shape[2]);
+            const auto* td = gguf_type_desc(ty);
+            const uint64_t nbytes = st.off_end - st.off_begin;
+            if (!td || td->elems == 0 || elems % static_cast<uint64_t>(td->elems) != 0 ||
+                nbytes != (elems / static_cast<uint64_t>(td->elems)) * static_cast<uint64_t>(td->bytes)) {
+                err = path + ": " + st.name + " dtype/size mismatch";
+                return false;
+            }
+            const uint64_t part = nbytes / static_cast<uint64_t>(n_exp);
+            const size_t dot = ck.rfind('.');
+            const std::string pre = ck.substr(0, dot);
+            const std::string role = ck.substr(dot + 1);
+            for (int64_t e = 0; e < n_exp; ++e) {
+                DirectTensor dt;
+                dt.dtype = td->name;
+                dt.file = fi;
+                dt.off = data_base + st.off_begin + static_cast<uint64_t>(e) * part;
+                dt.bytes = part;
+                dt.shape = {st.shape[1], st.shape[2]};
+                out.tensors[pre + "." + std::to_string(e) + "." + role + ".weight"] = std::move(dt);
+            }
+            continue;
+        }
+        const auto* td = gguf_type_desc(ty);
+        const uint64_t elems = st.shape.size() >= 2
+            ? static_cast<uint64_t>(st.shape[0]) * static_cast<uint64_t>(st.shape[1])
+            : static_cast<uint64_t>(st.shape.empty() ? 1 : st.shape[0]);
+        const uint64_t nbytes = st.off_end - st.off_begin;
+        if (!td || td->elems == 0 || elems % static_cast<uint64_t>(td->elems) != 0 ||
+            nbytes != (elems / static_cast<uint64_t>(td->elems)) * static_cast<uint64_t>(td->bytes)) {
+            err = path + ": " + st.name + " dtype/size mismatch (" + st.dtype + ")";
+            return false;
+        }
+        DirectTensor dt;
+        dt.dtype = td->name;
+        dt.file = fi;
+        dt.off = data_base + st.off_begin;
+        dt.bytes = nbytes;
+        dt.shape = st.shape;
+        out.tensors[std::move(ck)] = std::move(dt);
+    }
+    return true;
+}
+
+// Reads config.json beside the shards and fills out.kv with the V3.2 geometry: every layer its own
+// full-context KV source (ratios all 1), no hyper-connection, no grouped output projection, and the
+// indexer top-k from the config. Returns false on a config that is not V3.2 (no index_topk).
+bool load_v32_config(const std::string& model_dir, DirectPackData& out, std::string& err) {
+    std::unordered_map<std::string, GgufVal> cfg;
+    const std::string cpath = (fs::path(model_dir) / "config.json").string();
+    if (!parse_json_config(cpath, cfg, err)) return false;
+    auto has = [&](const char* k) { return cfg.count(k) != 0; };
+    if (!has("index_topk") || !has("num_key_value_heads")) {
+        err = cpath + ": not a DeepSeek-V3.2 style config (no index_topk)";
+        return false;
+    }
+    auto num = [&](const char* k, double def) {
+        auto it = cfg.find(k);
+        return it == cfg.end() ? def : it->second.as_f64();
+    };
+    auto istr = [&](const char* k, const char* def) {
+        auto it = cfg.find(k);
+        return it == cfg.end() || it->second.s.empty() ? std::string(def) : it->second.s;
+    };
+    const int nl = (int) num("num_hidden_layers", 0);
+    const bool has_mtp = has("num_nextn_predict_layers") && cfg["num_nextn_predict_layers"].as_i64() > 0;
+    if (nl <= 0) {
+        err = cpath + ": num_hidden_layers missing";
+        return false;
+    }
+    out.kv["format"] = "gguf";   // the loader's gguf path (BF16 rows); kept so Pack::from reads one format
+    out.kv["model_dir"] = model_dir;
+    out.kv["variant"] = "1";   // Geo::variant: 1 = V3.2 (the number is read by Pack::num)
+    out.kv["vocab_size"] = std::to_string((int64_t) num("vocab_size", 0));
+    out.kv["hidden_size"] = std::to_string((int64_t) num("hidden_size", 0));
+    // the MTP layer rides as block nl (its tensors are layers.<nl>.*): block_count covers it
+    out.kv["num_hidden_layers"] = std::to_string(has_mtp ? nl + 1 : nl);
+    out.kv["trunk_layers"] = std::to_string(nl);
+    out.kv["num_attention_heads"] = std::to_string((int64_t) num("num_attention_heads", 0));
+    // V3.2's head_dim is the MLA latent: kv_lora (512) + rope (64)
+    out.kv["head_dim"] = std::to_string((int64_t) (num("kv_lora_rank", 512) + num("qk_rope_head_dim", 64)));
+    out.kv["qk_rope_head_dim"] = std::to_string((int64_t) num("qk_rope_head_dim", 64));
+    out.kv["q_lora_rank"] = std::to_string((int64_t) num("q_lora_rank", 0));
+    out.kv["o_lora_rank"] = "0";       // single o_proj, no grouped low-rank output
+    out.kv["o_groups"] = "1";
+    out.kv["n_routed_experts"] = std::to_string((int64_t) num("n_routed_experts", 0));
+    out.kv["num_experts_per_tok"] = std::to_string((int64_t) num("num_experts_per_tok", 0));
+    out.kv["moe_intermediate_size"] = std::to_string((int64_t) num("moe_intermediate_size", 0));
+    out.kv["intermediate_size"] = std::to_string((int64_t) num("intermediate_size", 0));
+    out.kv["first_k_dense_replace"] = std::to_string((int64_t) num("first_k_dense_replace", 0));
+    out.kv["sliding_window"] = "0";    // V3.2: no window ring, the full context is the KV
+    out.kv["hc_mult"] = "0";           // standard residual stream
+    out.kv["hc_sinkhorn_iters"] = "0";
+    out.kv["index_n_heads"] = std::to_string((int64_t) num("index_n_heads", 0));
+    out.kv["index_head_dim"] = std::to_string((int64_t) num("index_head_dim", 128));
+    out.kv["index_topk"] = std::to_string((int64_t) num("index_topk", 2048));
+    out.kv["candidate_topk_blocks"] = "0";   // V3.2 selects over all tokens: no candidate pre-filter
+    out.kv["candidate_block_size"] = "1";
+    out.kv["candidate_source_layer_id"] = "-1";
+    out.kv["rope_theta"] = fmt_double(num("rope_theta", 1e4));
+    out.kv["rope_scaling.factor"] = fmt_double(num("rope_scaling.factor", 1.0));
+    out.kv["rope_scaling.beta_fast"] = fmt_double(num("rope_scaling.beta_fast", 32.0));
+    out.kv["rope_scaling.beta_slow"] = fmt_double(num("rope_scaling.beta_slow", 1.0));
+    out.kv["rope_scaling.original_max_position_embeddings"] =
+        std::to_string((int64_t) num("rope_scaling.original_max_position_embeddings", 0));
+    out.kv["max_position_embeddings"] = std::to_string((int64_t) num("max_position_embeddings", 0));
+    out.kv["rms_norm_eps"] = fmt_double(num("rms_norm_eps", 1e-5));
+    out.kv["routed_scaling_factor"] = fmt_double(num("routed_scaling_factor", 1.0));
+    out.kv["swiglu_limit"] = fmt_double(num("swiglu_limit", 0.0));
+    auto eit = cfg.find("eos_token_id");
+    if (eit != cfg.end()) out.kv["eos_token_id"] = std::to_string(eit->second.as_i64());
+    // every layer writes its own full-context KV (ratio 1); no kv/index source sharing
+    std::string ratios;
+    for (int i = 0; i < nl + (has_mtp ? 1 : 0); ++i) {
+        if (i) ratios += ',';
+        ratios += '1';
+    }
+    out.kv["compress_ratios"] = ratios;
     return true;
 }
 
@@ -1265,6 +1596,32 @@ bool load_direct_gguf(const DirectLoadRequest& req, DirectPackData& out, std::st
     out = DirectPackData{};
     std::vector<std::string> shard_paths;
     if (!discover_model_shards(req.model_path, shard_paths, out.model_dir, err)) return false;
+
+    // DeepSeek-V3.2 style HF safetensors (config.json + model-NNNNN-of-NNNNN.safetensors,
+    // e.g. Xing4.1-Preview): a load path of their own, sharing only the tensor map.
+    {
+        std::vector<std::string> sf;
+        for (const auto& sp : shard_paths)
+            if (ends_with(sp, ".safetensors")) sf.push_back(sp);
+        std::error_code ec_cfg;
+        const bool config_v32 = fs::exists(fs::path(out.model_dir) / "config.json", ec_cfg);
+        if (!sf.empty() && (config_v32 || shard_paths.size() == sf.size())) {
+            if (!load_v32_config(out.model_dir, out, err)) return false;
+            for (const auto& sp : sf) {
+                const int fi = add_file_unique(out.files, fs::absolute(fs::path(sp)).string());
+                if (!register_safetensors_shard(sp, fi, out, err)) return false;
+            }
+            if (out.tensors.empty()) {
+                err = req.model_path + ": no recognisable tensors in the safetensors shards";
+                return false;
+            }
+            if (req.verbose)
+                std::fprintf(stderr, "ds4: V3.2 safetensors loaded %zu tensors from %zu shard(s)\n",
+                             out.tensors.size(), sf.size());
+            return true;
+        }
+        if (config_v32 && !sf.empty()) return true;   // (mixed folders fall through to the GGUF error)
+    }
 
     std::vector<GgufHeader> gs;
     std::unordered_map<std::string, GgufVal> kv;

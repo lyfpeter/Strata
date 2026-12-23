@@ -648,6 +648,10 @@ struct Geo {
     int vocab = 0, dim = 0, nl = 0, heads = 0, hd = 0, rd = 0, q_lora = 0, o_lora = 0, o_groups = 0, n_exp = 0,
         k_exp = 0, ff = 0, win = 0, hc = 0, sinkhorn = 0, ix_heads = 0, ix_hd = 0, ix_topk = 0, cand_src = -1,
         cand_topk = 0, cand_blk = 0, orig_ctx = 0, eos = 1;
+    int variant = 0;   // 0: V4.1-Flash (window ring + compressed rows), 1: V3.2 (Xing4.1: full per-token
+                       // latent KV with a single-level global token top-k indexer; no hyper-connection,
+                       // no grouped output projection; kv_lora/rope split head_dim 512+64 -> here 576)
+    int trunk = 0;     // (v32) the trunk's layers (nl keeps the MTP layer in the count)
     float eps = 1e-20f, hc_eps = 1e-6f, route_scale = 1.0f, lim = 0.0f;
     double rope_theta = 1e4, comp_theta = 1e4, factor = 1.0, beta_fast = 32, beta_slow = 1;
     std::vector<int> ratios, kv_src, ix_src, eg_layers;
@@ -656,6 +660,8 @@ struct Geo {
     std::vector<int> d_targets;
 
     void from(const Pack& p) {
+        variant = p.num("variant", 0) == 1 ? 1 : 0;
+        trunk = (int) p.num("trunk_layers", (double) p.num("num_hidden_layers", 0));
         vocab = (int) p.num("vocab_size", 0), dim = (int) p.num("hidden_size", 0);
         nl = (int) p.num("num_hidden_layers", 0), heads = (int) p.num("num_attention_heads", 0);
         hd = (int) p.num("head_dim", 0), rd = (int) p.num("qk_rope_head_dim", 0);
@@ -2841,9 +2847,26 @@ struct Model::Impl {
                 if (raw_b > eg_rb) eg_rb = raw_b;
             }
         }
-        if (g.hd != 512 || g.ix_hd != 128 || g.k_exp > 8 || g.hc > 8) {
-            err = "geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
-                  std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
+        if (g.variant == 0) {
+            if (g.hd != 512 || g.ix_hd != 128 || g.k_exp > 8 || g.hc > 8) {
+                err = "geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
+                      std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
+                return false;
+            }
+        } else {
+            // V3.2 (Xing4.1): the latent row is kv_lora + rope (512+64 = 576), no window, no hc, the
+            // indexer's single-level global token top-k (2048). Execution support lands with the v32
+            // attention branch; the guard states the shape this build makes the attempt for.
+            if (g.hd != 576 || g.ix_hd != 128 || g.k_exp > 8 || g.hc != 0 || g.win != 0 ||
+                g.o_lora != 0 || g.o_groups != 1 || (int) g.ratios.size() < g.nl) {
+                err = "V3.2 geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
+                      std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) +
+                      ", hc " + std::to_string(g.hc) + ", window " + std::to_string(g.win) + ", o_lora " +
+                      std::to_string(g.o_lora) + ", o_groups " + std::to_string(g.o_groups) + ")";
+                return false;
+            }
+            err = "V3.2 (Xing4.1-style) checkpoints load; their attention branch is not built yet"
+                  " - the V4.1-Flash window/compression kernels do not run this model";
             return false;
         }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
