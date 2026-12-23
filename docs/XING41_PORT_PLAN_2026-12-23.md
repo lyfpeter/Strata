@@ -113,7 +113,34 @@ MoE（层 3+）：`mlp.gate [256,4096](F32)` + `e_score_correction_bias [256](F3
 
 ## 4. 阶段计划
 
-### Ph0 DSA 拓扑对比研究（当前）
+> **2026-12-23 进展更新**（Ph1 已推进至 3.5/5，分支 `merge/upstream-0.2.40`，提交
+> `899e1ed38` 加载线 → `5d9008bb2` v32 层路径 → `2d15bf87b` V3.2 attention 核心）：
+>
+> - **加载线完成**：safetensors 46 分片直读（875 张量）、config.json 解读、v32 几何填充；
+> - **层路径完成**：`hc_plain` 标准残差（hc 系 kernel 数学退化复用）、单 `attn.wo` 投影、
+>   v32 权重集（无 sink/hc_*/compressor）；
+> - **attention 核心完成**：全量 per-position BF16 KV 缓存（复用 Src 机制，ratio=1）、
+>   indexer 键从层输入 x 生成（vLLM 语义，k_norm 的 HF LayerNorm bias 预加进权重）、
+>   `index_score + topk` 单级全局 top-2048（无候选块分支，kernel 原样复用）、
+>   `v32_absorb` 新 kernel（吸收式 q：W_UK 预乘 + rope 尾拼接，行 576）、
+>   `sparse_attn_kernel<KD,VD>` 模板化（576/512 V/K 分维、sink 可空）、
+>   softmax scale 对齐参考实现（`192^-0.5 × yarn mscale²` = 0.13086；
+>   `compress_rope_theta` 镜像主 theta 使 freqs_comp 即 V3.2 的 YaRN 频率）。
+> - **当前阻塞**：Xing4.1 的 **BF16 专家**没有执行路径（`expert_layout` 只认
+>   EXL3/MXFP4/低比特块类型）——引擎停在 `layers.0.ffn.experts.0.w1: not an EXL3 (mul1)
+>   matrix`。两条出路：
+>   1. **量化路线**（推荐，本来就是 Ph3 要做的）：用 Xing4.0 的 IQ4_XS 工具链思路把 256
+>      专家/层 量化成 dsv41 支持的 ggml 低比特（走 `expert_layout_mx` 现成路径），dense
+>      权重保持 BF16 直读；
+>   2. **BF16 专家执行**：给专家 blob/kernel 加 BF16 行解释（深入 moe_win_group/CPU
+>   lane/iq 层，30+ 处，工作量大）。
+> - **已验证**：每步编译零错误（sm_75/cuda12.8）；V4.1 回归始终绿
+>   （`ctest -R dsv41|xing4` 12/12、`serve.test_dsv41_1214` 8/8）；前向冒烟推进到专家层
+>   （attention 及之前的全部阶段已过）。
+> - **下一步**：Ph2 前置（专家量化器，先做 IQ4_XS）→ 短 prompt 完整前向 → 数值对齐
+>   vLLM 插件（greedy 对照）→ chunk 路径 v32 接线（长 prompt prefill）→ MTP。
+
+### Ph0 DSA 拓扑对比研究（已完成，见 §5）
 - 输入：`ds4_kernels.cuh` 的两级选择语义 vs Xing4.1 官方部署插件（vLLM-plugin-FL / SGLang）中
   Xing4.1/DeepSeekV32 的 DSA 实现；模型 `chat_template.jinja`、`xing4.1-preview-flagos.md` 线索。
 - 产出：同构性结论（数学等价 / 近似但可适配 / 根本不同），写入本文 §5。
