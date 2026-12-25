@@ -63,6 +63,28 @@ base_model:
   显存约 22.7 GB；热态 decode 34–36 tok/s，16K/32K prompt prefill 285/229 tok/s。
 - MTP 投机解码（`--spec 1` / `--spec 2`）在 GPU 采样下折合 26–30 tok/s，低于普通解码，不建议开启。
 
+### NVIDIA GeForce RTX 4090（24 GiB，sm_89）
+
+环境：Windows 11（原生非容器），双 4090（模型跑 GPU1，GPU0 留给桌面），CUDA 13.5 + MSVC 14.44 源码构建
+Strata 0.1.92（`cc3e52429`），上下文 32,768，KV 缓存 f16，64 专家槽/层全部驻留，`--chunk 4096`，
+开启 GPU 采样与 CUDA Graph（attention + FFN 两半层），思考模式开启。
+
+| 场景 | 结果 |
+|---|---|
+| 短上下文 decode（热态，900 new tokens） | **128–129 tok/s**（贪心/默认采样一致） |
+| 2.1K 上下文 decode | 78–92 tok/s |
+| 2.1K prompt prefill | TTFT 3.7 s，583 tok/s |
+| 4.5K prompt prefill（LONG_PREFILL） | TTFT 5.6 s，807 tok/s |
+| 显存占用 | 约 17.1–17.7 GB 已用，6.8 GB 空闲 |
+
+同机参数影响（供复现参考）：
+
+- CUDA Graph 是 Windows 上最大的单项收益（kernel launch 开销主导）：关掉约 **60–62 tok/s**；
+  只捕获 attention 半层约 88–90 tok/s；本仓库 `cc3e52429` 把 FFN 半层也纳入图捕获后达到 128–129。
+- `--chunk 4096` 的 prefill 明显快于 512（4.5K prompt：807 对 187 tok/s）；decode 不受影响。
+- MTP 投机解码（`--spec 2`）只在贪心请求下生效且收益约 +2 tok/s，默认采样会自动回退反而更慢，不建议开启。
+- 首个请求受加载/预热影响（82–118 tok/s），稳态以第二、三次请求为准。
+
 ### Tesla T4（15 GiB，sm_75）
 
 环境：Tesla T4（15 GiB，驱动 575.57.08，CUDA 12.8.1）、上下文 32,768、KV 缓存 q8_0、
