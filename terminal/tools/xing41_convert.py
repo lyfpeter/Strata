@@ -43,31 +43,31 @@ def layer_targets(i, index, dense):
     out = [
         Target(p + "attn_norm.weight", b + "input_layernorm.weight", "f32"),
         Target(p + "ffn_norm.weight", b + "post_attention_layernorm.weight", "f32"),
-        Target(p + "attn_q_a.weight", b + "self_attn.q_a_proj.weight", "bf16"),
+        Target(p + "attn_q_a.weight", b + "self_attn.q_a_proj.weight", "dq"),
         Target(p + "attn_q_a_norm.weight", b + "self_attn.q_a_layernorm.weight", "f32"),
-        Target(p + "attn_q_b.weight", b + "self_attn.q_b_proj.weight", "bf16"),
-        Target(p + "attn_kv.weight", b + "self_attn.kv_a_proj_with_mqa.weight", "bf16"),
+        Target(p + "attn_q_b.weight", b + "self_attn.q_b_proj.weight", "dq"),
+        Target(p + "attn_kv.weight", b + "self_attn.kv_a_proj_with_mqa.weight", "dq"),
         Target(p + "attn_kv_a_norm.weight", b + "self_attn.kv_a_layernorm.weight", "f32"),
-        Target(p + "attn_kv_b.weight", b + "self_attn.kv_b_proj.weight", "bf16"),
-        Target(p + "attn_output.weight", b + "self_attn.o_proj.weight", "bf16"),
-        Target(p + "attn_indexer_attn_q_b.weight", b + "self_attn.indexer.wq_b.weight", "bf16"),
-        Target(p + "attn_indexer_attn_k.weight", b + "self_attn.indexer.wk.weight", "bf16"),
+        Target(p + "attn_kv_b.weight", b + "self_attn.kv_b_proj.weight", "bf16"),  # read raw by the kernels
+        Target(p + "attn_output.weight", b + "self_attn.o_proj.weight", "dq"),
+        Target(p + "attn_indexer_attn_q_b.weight", b + "self_attn.indexer.wq_b.weight", "dq"),
+        Target(p + "attn_indexer_attn_k.weight", b + "self_attn.indexer.wk.weight", "dq"),
     ]
     if not dense:   # the routed experts' bias exists on the MoE layers only
         out.append(Target(p + "exp_probs_b.bias", b + "mlp.gate.e_score_correction_bias", "f32"))
     # k_norm: HF LayerNorm weight + bias folded into one F32 weight
     out.append(Target(p + "attn_indexer_k_norm.weight", b + "self_attn.indexer.k_norm.weight", "f32",
                       parts=b + "self_attn.indexer.k_norm.bias", op="fold_bias"))
-    out.append(Target(p + "attn_indexer_proj.weight", b + "self_attn.indexer.weights_proj.weight", "bf16"))
+    out.append(Target(p + "attn_indexer_proj.weight", b + "self_attn.indexer.weights_proj.weight", "bf16"))  # f16raw path
     if dense:
         # the dense FFN rides as this layer's "shared expert" slots (ffn.shared_experts.w1/w3/w2):
         # the engine treats a layer with no routed experts as plain-MLP and runs these through it
         for role, slot in (("gate", "w1"), ("up", "w3"), ("down", "w2")):
-            out.append(Target(p + f"ffn_{role}_shexp.weight", b + f"mlp.{role}_proj.weight", "bf16"))
+            out.append(Target(p + f"ffn_{role}_shexp.weight", b + f"mlp.{role}_proj.weight", "dq"))
     else:
         out.append(Target(p + "ffn_gate_inp.weight", b + "mlp.gate.weight", "f32"))
         for role in ("gate", "up", "down"):
-            out.append(Target(p + f"ffn_{role}_shexp.weight", b + f"mlp.shared_experts.{role}_proj.weight", "bf16"))
+            out.append(Target(p + f"ffn_{role}_shexp.weight", b + f"mlp.shared_experts.{role}_proj.weight", "dq"))
     return out
 
 
@@ -105,7 +105,7 @@ def tensor_targets(cfg, index, layers=None):
             ]
     out += [
         Target("output_norm.weight", "model.norm.weight", "f32"),
-        Target("output.weight", "lm_head.weight", "bf16"),
+        Target("output.weight", "lm_head.weight", "dq"),
     ]
     return out
 
@@ -242,6 +242,8 @@ def convert(a) -> int:
     exp_count = [t for t in targets if t.dtype == "q"]
     print(f"{len(targets)} tensors ({len(exp_count)} expert matrices)", flush=True)
 
+    qtype_dense = {"q6_k": gguf.GGMLQuantizationType.Q6_K, "q4_k": gguf.GGMLQuantizationType.Q4_K,
+                   "q5_k": gguf.GGMLQuantizationType.Q5_K}.get(a.dense_type)
     for at, t in enumerate(targets, 1):
         if t.dtype == "q":
             experts = []
@@ -252,6 +254,25 @@ def convert(a) -> int:
             data = quantize_kquant(arr, qtype_out, workers=a.workers)
             w.add_tensor(t.name, data, raw_dtype=qtype_out)
             del arr, data
+        elif t.dtype == "dq":
+            # a dense matrix (attention / FFN / head) in the K-quant chosen by --dense-type, so
+            # the VRAM-bound weights of a 45-layer trunk fit a 16 GB card; shapes the blocks do
+            # not tile stay BF16 (the engine's mat() reads either).  raw_shape states the [rows,
+            # cols] dims outright: the quantized byte array's own [1, rows, bytes] shape would
+            # otherwise carry a spurious leading batch axis into the GGUF header (the engine's
+            # 2D dense-mat readers refused it; the first q6_k draft of the file hit exactly that).
+            arr = np.ascontiguousarray(get(t.hf), dtype=np.float32)
+            if qtype_dense is not None and arr.shape[0] % 256 == 0 and arr.shape[1] % 256 == 0:
+                data = quantize_kquant(arr[None, :, :], qtype_dense, workers=a.workers)  # [1, rows, cols]
+                # raw_shape is the BYTE shape ([rows, bytes a row]); the writer converts it against
+                # the type into the [rows, cols] dims, so the header carries a plain 2D matrix --
+                # no spurious batch axis (the engine's dense-mat readers take 2D only).
+                w.add_tensor(t.name, data[0], raw_shape=data[0].shape, raw_dtype=qtype_dense)
+                del data
+            else:
+                b = (arr.view(np.uint32) >> 16).astype(np.uint16)
+                w.add_tensor(t.name, b, raw_dtype=gguf.GGMLQuantizationType.BF16)
+            del arr
         elif t.op == "fold_bias":
             w_as = np.ascontiguousarray(get(t.hf), dtype=np.float32)
             w_b = np.ascontiguousarray(get(t.parts), dtype=np.float32)
@@ -281,6 +302,8 @@ def main(argv=None) -> int:
     ap.add_argument("--model", required=True, help="a Xing4.1-Preview HF directory")
     ap.add_argument("--out", required=True, help="the GGUF to write")
     ap.add_argument("--outtype", choices=("iq4_xs", "q6_k", "q4_k"), default="iq4_xs")
+    ap.add_argument("--dense-type", choices=("q6_k", "q4_k", "q5_k", "bf16"), default="q6_k",
+                    help="the attention / FFN / head matrices' block type (bf16 keeps them large)")
     ap.add_argument("--workers", type=int, default=16, help="expert quantization workers (forked)")
     ap.add_argument("--layers", type=int, help="convert only the first N blocks (a test file)")
     args = ap.parse_args(argv)

@@ -481,6 +481,11 @@ struct Pack {
             x.off = dt.off;
             x.bytes = dt.bytes;
             x.shape = std::move(dt.shape);
+            // A batched quantiser writes a dense [rows, cols] matrix with a leading batch axis of 1
+            // ([1, rows, cols]); the dense-mat loaders below read 2D shapes only. Strip that axis
+            // here, at the pack's single entry, rather than per call site (a shape-level rule,
+            // never a tensor-name special case).
+            if (x.shape.size() == 3 && x.shape[0] == 1) x.shape.erase(x.shape.begin());
             t.emplace(name, std::move(x));
         }
         eg_vocab = data.eg_vocab;
@@ -3071,6 +3076,12 @@ struct Model::Impl {
             }
         }
         if (!o.dspark) g.n_mtp = 0;
+        // (v32) the GGUF's block_count covers the MTP block (blk.<trunk>.nextn.*), which this
+        // build does not execute: with DSpark off the layer loop stops at the trunk's end
+        if (g.variant == 1) {
+            g.nl = std::min(g.nl, std::max(1, g.trunk));
+            if ((int) g.ratios.size() < g.nl) g.ratios.resize((size_t) g.nl, 1);
+        }
         if (o.dspark_block > 0 && std::getenv("DS4_DSPARK_MAX") == nullptr) max_drafts = o.dspark_block;   // (--dspark-block N: at most N drafts a round)
         L.resize((size_t) (g.nl + g.n_mtp));
         int last_src = -1;
@@ -11969,6 +11980,10 @@ struct Model::Impl {
     // (the compressed KV and the index keys past them are written again when those positions come)
     void rollback(int64_t p0, int T, int keep) {
         if (keep >= T) return;
+        // V3.2 (Xing4.1) has no window ring (g.win == 0): the restore kernel would take (p0 + t) % 0
+        // on the device - an undefined address, an illegal write. There is nothing to restore: skip
+        // the whole ring pass; only the positions/tokens roll back below.
+        if (g.win > 0) {
         // the ring rows: one launch a device for all its layers (a launch a layer and member was ~300 on 8-way tensor
         // parallel, a millisecond of the host's before the next draft)
         std::vector<RingBatch> rb(devs.size());
@@ -11989,19 +12004,7 @@ struct Model::Impl {
                 cudaSetDevice(devs[di].id);
                 ring_restore_batch(rb[di], p0, g.win, keep, T, g.hd, devs[di].st);
             }
-        for (int il = 0; il < g.nl; ++il)
-            for (int m = 0; m < L[(size_t) il].nm; ++m) {
-                Layer& l = member(L[(size_t) il], m);
-                Dev& d = devs[(size_t) l.dev];
-                if (l.c_snap != nullptr) {
-                    cudaSetDevice(d.id);
-                    const size_t ns = (size_t) l.ratio * g.hd * 4;
-                    cudaMemcpyAsync(l.c_kv, l.c_snap, ns, cudaMemcpyDeviceToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, l.c_snap + (size_t) l.ratio * g.hd, ns, cudaMemcpyDeviceToDevice, d.st);
-                    compress_win(l.c_rows, l.c_rows + (size_t) kWin * g.hd, l.c_kv, l.c_score, l.ratio, (int) p0, keep,
-                                 g.hd, l.c_norm, g.eps, d.latent, d.st);
-                }
-            }
+        }   // (g.win > 0)
         pos = p0 + keep;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -14424,7 +14427,11 @@ struct Model::Impl {
                 // before ext_to_ring overwrote nothing (they stay in place)
                 for (int t = 0; t < T; ++t) {
                     const size_t dst = ((size_t) (p0 + t) * HD) * 2;
-                    CK(cudaMemcpyAsync((*A.ckv)[(size_t) l.dev] + dst, d.ext + ((size_t) g.win + (size_t) t) * HD * 2,
+                    // d.ext is uint16_t* (BF16 rows of HD values): the row at ext + (win + t) * HD
+                    // elements, its byte length HD * 2. The old (win + t) * HD * 2 read the pointer
+                    // as if it were bytes and walked past the (win + kWin) rows allocated (T >= 8:
+                    // cudaMemcpyAsync invalid argument on a full 16-token window).
+                    CK(cudaMemcpyAsync((*A.ckv)[(size_t) l.dev] + dst, d.ext + ((size_t) g.win + (size_t) t) * HD,
                                        (size_t) HD * 2, cudaMemcpyDeviceToDevice, s));
                 }
                 if (l.owns_k) {
@@ -15603,7 +15610,8 @@ struct Model::Impl {
     void rollback_run(int i, int keep) {
         const MRun& r = mruns[(size_t) i];
         SeqState& q = sqs[(size_t) r.seq];
-        if (keep < r.n) {
+        if (keep < r.n) {   // (V3.2: no ring - g.win == 0; the restore kernel would take (p0 + t) % 0. Skip it all.)
+        if (g.win > 0) {
             std::vector<RingBatch> rb(devs.size());
             for (int il = 0; il < g.nl; ++il)
                 for (int mi = 0; mi < L[(size_t) il].nm; ++mi) {
@@ -15635,6 +15643,7 @@ struct Model::Impl {
                     cudaSetDevice(devs[di].id);
                     ring_restore_batch(rb[di], r.p0, g.win, keep, r.n, g.hd, devs[di].st);
                 }
+        }   // (g.win > 0)
         }
         q.pos = r.p0 + keep;
         q.toks.resize((size_t) q.pos);
