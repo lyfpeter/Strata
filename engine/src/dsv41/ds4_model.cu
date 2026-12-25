@@ -2886,6 +2886,14 @@ struct Model::Impl {
         }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
+        // V3.2 has no compressed-attention rows: every layer's rope (latent tail and query) is the
+        // model's own - rope_theta with the yarn ramp over orig_ctx, matching the reference's
+        // rotary (deepseek_yarn). The compressor table (compress_rope_theta, a V4.1-Flash key the
+        // Xing4.1 config never carries) must not leak in through the ratio >= 1 table switch.
+        if (g.variant == 1) {
+            freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
+            if (g.orig_ctx <= 0) freqs_comp = freqs_win;   // (no yarn section: the plain table)
+        }
 
         // devices
         int ndev = 0;
@@ -11444,7 +11452,7 @@ struct Model::Impl {
                 fk.rd = g.rd;
                 fk.pos = (int) (p0 + a);
                 fk.freqs = d.freqs_win;
-                fk.quant = 1;
+                fk.quant = g.variant == 1 ? 0 : 1;   // (V3.2: BF16 rows, no RT - attn_core's rule)
                 fk.dst = d.ext + (size_t) g.win * HD;
                 fk.dst_stride = HD;
                 finish(d.kvr, na, HD, HD, fk, d.st);
@@ -12098,7 +12106,7 @@ struct Model::Impl {
             fk.rd = g.rd;
             fk.pos = (int) p0;
             fk.freqs = freqs;
-            fk.quant = 1;
+            fk.quant = g.variant == 1 ? 0 : 1;   // (V3.2: BF16 rows, no RT - attn_core's rule)
             fk.dst = c.ext + (size_t) g.win * HD;
             fk.dst_stride = HD;
             finish(c.kvr, T, HD, HD, fk, s);
@@ -14388,10 +14396,30 @@ struct Model::Impl {
         fk.rd = g.rd;
         fk.pos = (int) p0;
         fk.freqs = freqs;
-        fk.quant = 1;
+        // V3.2 keeps the reference's cache verbatim: the latent row written BF16, no FP8
+        // round-trip. The RT is V4.1's window-ring format (kKvFp8 storage): with no ring in
+        // V3.2 (g.win == 0) it buys no storage and only drifts the rows the reference reads
+        // raw (vLLM's cache stays BF16 unless fp8_ds_mla is asked for, and even that is a
+        // 128-block quant with the rope tail kept BF16 - a different quant entirely).
+        fk.quant = g.variant == 1 ? 0 : 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
-        finish(kvr, T, HD, HD, fk, s);
+        if (g.variant == 1) {
+            // V3.2's norm covers the latent only: kv_a_layernorm is a 512-wide RMSNorm and the
+            // rope tail rides along un-normed (the reference's kv_a/k_pe split). finish() norms
+            // over its whole len, so the row goes in two pieces: the latent (norm + weight,
+            // written to dst rows of HD), then the tail (rd as its own len: rope only, dst
+            // offset into the same HD-stride rows).
+            Finish fl = fk;
+            fl.rd = 0;
+            finish(kvr, T, HD - g.rd, HD, fl, s);
+            Finish ft = fk;
+            ft.w = nullptr;
+            ft.dst = fk.dst + (HD - g.rd);
+            finish(kvr + (HD - g.rd), T, g.rd, HD, ft, s);
+        } else {
+            finish(kvr, T, HD, HD, fk, s);
+        }
         if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)

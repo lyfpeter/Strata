@@ -2465,8 +2465,12 @@ __global__ void __launch_bounds__(kThreads) v32_absorb_kernel(const uint16_t* __
         for (int j = 0; j < 128; ++j) s += qi[j] * bf16f(wcol[(size_t) j * 512 + r]);
         qo[r] = s;
     }
-    for (int c = threadIdx.x * 2; c < 64; c += kThreads * 2)   // the rope tail, a 32-bit word a thread
-        ((uint32_t*) (qo + 512))[c >> 1] = ((const uint32_t*) (qi + 128))[c >> 1];
+    // the rope tail: 64 float slots, a thread a 32-bit word.  The old `c = tid * 2; c < 64`
+    // loop enumerated even float indices and wrote word [c >> 1] - thread tid wrote word tid
+    // once and quit, covering only qo[512 .. 543]: the tail's last 32 values were never
+    // written (zero for every head, every token - the model drifted from layer 0 on).
+    for (int w = threadIdx.x; w < 64; w += kThreads)
+        ((uint32_t*) (qo + 512))[w] = ((const uint32_t*) (qi + 128))[w];
 }
 void v32_absorb(const uint16_t* wkv, const float* q_in, int heads, int T, float* q_out, cudaStream_t s) {
     if (T > 0) strata_ds4_launch(v32_absorb_kernel, dim3(heads, T), kThreads, 0, s, wkv, q_in, heads, q_out);
