@@ -219,10 +219,24 @@ void standard_moe_debug(const char* dir, int layer) {
     g_debug_layer = layer;
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+/// `ids[g]` holds the expert the router picked; the pool indexes slots.  Mapping on the device keeps the decode
+/// step free of host readbacks, which is what lets layer_gpu.cu capture this call as a graph.
+__global__ void slot_ids_from_lut(int32_t* ids, const int32_t* lut, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) ids[i] = lut[ids[i]];
+}
+#endif
+
+bool standard_moe_graphable(const MoeStage* stage) {    // No staging callback: the ids the router wrote index the weight plane directly.  A callback is fine only
+    // when the arena already holds every expert at its own id (`direct_ids`): then nothing is read back, nothing
+    // is uploaded and nothing runs on the aux stream, so the whole call is device work on one stream.
+    return stage == nullptr || ((stage->fn == nullptr || stage->direct_ids) && !stage->verify_pipeline);
+}
+
 void standard_moe(const float* x, const MoeGpuWeights& w, int n_tok, int n_embd, int n_ff, int n_expert, int top_k,
                   int n_shared_ff, float routed_scale, int32_t* ids, float* topk_weights, float* out, void* scratch,
-                  void* stream, const MoeStage* stage) {
-    if (x == nullptr || ids == nullptr || topk_weights == nullptr || out == nullptr || scratch == nullptr ||
+                  void* stream, const MoeStage* stage) {    if (x == nullptr || ids == nullptr || topk_weights == nullptr || out == nullptr || scratch == nullptr ||
         stream == nullptr || !valid(w, n_tok, n_embd, n_ff, n_expert, top_k, n_shared_ff))
         throw std::invalid_argument("xing4 standard_moe: bad shape/type or a null buffer");
     const MoeLayout l = moe_layout(n_tok, n_embd, n_ff, n_expert, top_k, n_shared_ff);
@@ -297,6 +311,18 @@ void standard_moe(const float* x, const MoeGpuWeights& w, int n_tok, int n_embd,
         stage->route_ready_event != nullptr && stage->ids_ready_event != nullptr &&
         stage->copies_done_event != nullptr && stage->host_ids != nullptr && stage->host_slots != nullptr;
     const auto main_stream = static_cast<cudaStream_t>(stream);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (stage != nullptr && stage->slot_lut != nullptr && stage->fn == nullptr) {
+        // The router chose expert ids; the caller's pool indexes slots.  One tiny device pass turns ids into
+        // slots, so the whole call stays device work on this stream (no readback) - the condition the FFN
+        // half's CUDA graph capture relies on.
+        const int n_ids = (int) pairs;
+        slot_ids_from_lut<<<(n_ids + 63) / 64, 64, 0, main_stream>>>(ids, stage->slot_lut, n_ids);
+        if (cudaGetLastError() != cudaSuccess)
+            throw std::runtime_error("xing4 standard_moe: cannot map the routed ids to pool slots");
+        launched("xing4 standard_moe slot mapping");
+    }
+#endif
     const auto aux_stream = overlap ? static_cast<cudaStream_t>(stage->aux_stream) : main_stream;
     // Opt-in verify-window pipeline: stage the routed experts one token at a time so token t's grouped compute
     // hides token t+1's H2D.  Requires the overlap resources, a debug-free run, and a protection set large

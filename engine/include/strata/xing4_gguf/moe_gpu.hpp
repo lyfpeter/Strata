@@ -60,6 +60,9 @@ struct MoeStage {
     /// prefetched window at base 0.  Nothing has to move: the router's ids are the arena slots, so skip the host
     /// readback, the staging callback and the slot upload for this layer.
     bool direct_ids = false;
+    /// Device table `slot_lut[id]` (one layer's ids) that turns the router's ids into pool slots inside
+    /// standard_moe itself: no host readback and no staging callback, so a CUDA graph may capture the call.
+    const int32_t* slot_lut = nullptr;
     /// Optional overlap path: route readback and expert uploads run on `aux_stream`, so the shared expert's
     /// matvecs on the main stream can execute while the copy engine is busy.  All four handles must be set to
     /// enable it; `host_ids`/`host_slots` are pinned arrays of at least n_tok*top_k elements.
@@ -80,6 +83,11 @@ struct MoeStage {
 };
 
 std::size_t standard_moe_scratch_bytes(int n_tok, int n_embd, int n_ff, int n_expert, int top_k, int n_shared_ff);
+
+/// True when one standard_moe call is pure device work on its stream - no host readback, no staging callback
+/// upload, no aux-stream events - so a CUDA graph may capture it and replay it for the next decode step:
+/// either there is no staging callback, or the arena already holds every expert at its own id (`direct_ids`).
+bool standard_moe_graphable(const MoeStage* stage);
 
 /// Compute router logits, sigmoid/top-k with the model's correction bias and scale, run the selected experts
 /// with one grouped gate/up launch and one grouped down launch, then add the shared expert from the original

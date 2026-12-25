@@ -197,9 +197,26 @@ struct LayerGpuGraphs {
         void* stream = nullptr;
         int kv_format = 0;
         int n_tok = 0;
+        // the FFN half (decode only): every pointer standard_moe and the hyper-connection kernels bake in
+        const void* ffn_hc_fn = nullptr;
+        const void* ffn_norm = nullptr;
+        const void* moe_router = nullptr;
+        const void* moe_gate = nullptr;
+        const void* moe_up = nullptr;
+        const void* moe_down = nullptr;
+        const void* shared_gate = nullptr;
+        const void* shared_up = nullptr;
+        const void* shared_down = nullptr;
+        const int32_t* moe_lut = nullptr;
+        const int32_t* ffn_ids = nullptr;
+        const float* ffn_w = nullptr;
+        float* ffn_y = nullptr;
+        float* ffn_tmp = nullptr;
     };
     std::vector<Slot> slots;
+    std::vector<Slot> ffn_slots;   // a second graph per layer: the FFN half, when it is pure device work
     bool disabled = false;
+    bool ffn_disabled = false;
 };
 #else
 struct LayerGpuGraphs {
@@ -223,6 +240,8 @@ void layer_gpu_graphs_free(LayerGpuGraphs* graphs) {
     if (graphs == nullptr) return;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     for (auto& s : graphs->slots)
+        if (s.exec != nullptr) cudaGraphExecDestroy(s.exec);
+    for (auto& s : graphs->ffn_slots)
         if (s.exec != nullptr) cudaGraphExecDestroy(s.exec);
 #endif
     delete graphs;
@@ -455,6 +474,48 @@ bool layer_forward(const float* streams, const int32_t* positions, const int32_t
     if (sp) cudaEventRecord(sev[1], static_cast<cudaStream_t>(stream));
 #endif
 
+    // The FFN half is a second capturable region: with every expert resident and the router's ids read on the
+    // device (standard_moe_graphable), the whole hc-pre -> MoE -> hc-post span is pure device work on this one
+    // stream, so a decode step can replay it from a graph instead of launching ~8 kernels per layer.
+    bool ffn_done = false;
+    bool ffn_capture_now = false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (graphs != nullptr && !graphs->ffn_disabled && n == 1 && mc == nullptr && debug_dir == nullptr &&
+        s.n_expert > 0 && standard_moe_graphable(s.moe_stage)) {
+        if (graphs->ffn_slots.size() <= (std::size_t) s.layer_index)
+            graphs->ffn_slots.resize((std::size_t) s.layer_index + 1);
+        auto& fslot = graphs->ffn_slots[(std::size_t) s.layer_index];
+        const bool same = fslot.exec != nullptr && fslot.ffn_hc_fn == w.ffn_hc_fn && fslot.ffn_norm == w.ffn_norm &&
+                          fslot.moe_router == w.moe.router && fslot.moe_gate == w.moe.expert_gate &&
+                          fslot.moe_up == w.moe.expert_up && fslot.moe_down == w.moe.expert_down &&
+                          fslot.shared_gate == w.moe.shared_gate && fslot.shared_up == w.moe.shared_up &&
+                          fslot.shared_down == w.moe.shared_down &&
+                          fslot.moe_lut == (s.moe_stage != nullptr ? s.moe_stage->slot_lut : nullptr) && fslot.ffn_ids == ids &&
+                          fslot.ffn_w == topk_weights && fslot.ffn_y == y && fslot.ffn_tmp == tmp &&
+                          fslot.scratch == scratch && fslot.stream == stream && fslot.n_tok == n;
+        if (same) {
+            if (graph_launch(fslot.exec))
+                ffn_done = true;
+            else {
+                (void) cudaGetLastError();
+                graphs->ffn_disabled = true;
+            }
+        } else {
+            ffn_capture_now = true;
+        }
+    }
+#endif
+    while (!ffn_done) {
+        const bool ffn_capturing = ffn_capture_now;
+        ffn_capture_now = false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        if (ffn_capturing && cudaStreamBeginCapture(static_cast<cudaStream_t>(stream),
+                                                    cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (graphs != nullptr) graphs->ffn_disabled = true;
+            continue;   // the eager pass below
+        }
+#endif
     hc_pre_streams(tmp, w.ffn_hc_fn, w.ffn_hc_fn_type, w.ffn_hc_scale, w.ffn_hc_base, d, hc, n, 2 * hc + hc * hc,
                    s.rms_eps, s.sinkhorn_iters, s.hc_eps, s.clamp_min, s.clamp_max,
                    p(l.hc_scratch), mixes, pre, post, comb, collapsed, stream, mc);
@@ -483,6 +544,43 @@ bool layer_forward(const float* streams, const int32_t* positions, const int32_t
     if (sp) cudaEventRecord(sev[2], static_cast<cudaStream_t>(stream));
 #endif
     hc_post_streams(post, comb, y, tmp, hc, d, n, out_streams, stream);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        if (ffn_capturing) {
+            cudaGraph_t fg = nullptr;
+            cudaError_t fe = cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &fg);
+            cudaGraphExec_t fex = nullptr;
+            if (fe == cudaSuccess && fg != nullptr) fe = cudaGraphInstantiate(&fex, fg, 0ULL);
+            if (fg != nullptr) cudaGraphDestroy(fg);
+            if (fe != cudaSuccess || fex == nullptr) {
+                if (fex != nullptr) cudaGraphExecDestroy(fex);
+                (void) cudaGetLastError();
+                if (graphs != nullptr) graphs->ffn_disabled = true;
+                continue;   // the kernels above were recorded, not run: give the eager pass its turn
+            }
+            auto& fslot = graphs->ffn_slots[(std::size_t) s.layer_index];
+            if (fslot.exec != nullptr) cudaGraphExecDestroy(fslot.exec);
+            fslot.exec = fex;
+            fslot.ffn_hc_fn = w.ffn_hc_fn;
+            fslot.ffn_norm = w.ffn_norm;
+            fslot.moe_router = w.moe.router;
+            fslot.moe_gate = w.moe.expert_gate;
+            fslot.moe_up = w.moe.expert_up;
+            fslot.moe_down = w.moe.expert_down;
+            fslot.shared_gate = w.moe.shared_gate;
+            fslot.shared_up = w.moe.shared_up;
+            fslot.shared_down = w.moe.shared_down;
+            fslot.moe_lut = s.moe_stage != nullptr ? s.moe_stage->slot_lut : nullptr;
+            fslot.ffn_ids = ids;
+            fslot.ffn_w = topk_weights;
+            fslot.ffn_y = y;
+            fslot.ffn_tmp = tmp;
+            fslot.scratch = scratch;
+            fslot.stream = stream;
+            fslot.n_tok = n;
+        }
+#endif
+        ffn_done = true;
+    }
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (sp) {
         cudaEventRecord(sev[3], static_cast<cudaStream_t>(stream));
