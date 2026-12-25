@@ -140,6 +140,16 @@ MoE（层 3+）：`mlp.gate [256,4096](F32)` + `e_score_correction_bias [256](F3
 >   publish/mailbox（V4.1 router 语义在那）、dspark/parallel/--serve 面未验证。
 > - **下一步**：全量 46 层转换（~190 GB）→ 完整模型加载与前向 → 数值对齐 vLLM 插件
 >   （greedy 对照，Ph2）→ chunk 路径 v32 接线（长 prompt prefill）→ MTP。
+>
+> **2026-12-25 Ph1.5 进展**（提交 ，分支 merge/upstream-0.2.40）：
+> - 全量 46 层 q6_k-dense 转换落地（142.92 GiB：专家 IQ4_XS + dense Q6_K），T4 单卡可载
+>   （dense 8.40 GB VRAM + 10495 专家 140 GB RAM，冷启 ~19 分钟）；
+> - 修三个 CUDA 崩溃（详见提交）：①量化 dense 的 [1,r,c] 伪批维 ②V3.2 全量 KV 拷贝的
+>   uint16 指针步长 ③投机回滚在 g.win==0 下的模零崩溃（sanitizer 抓到 12k 非法写）；
+> - decode 128 token 零 CUDA 错误，短问 4.72 tok/s（CPU lane 133ms/token 主瓶颈）；
+>   8196 端口 serve（OpenAI/chat）跑通；
+> - **输出质量仍是 Ph1 水平**：greedy 也重复乱码（4 层小样同样）——数值对齐 vLLM
+>   （Ph2 greedy 对照）之前，输出不可用。性能/加载/崩溃线的修复成果独立有效。
 
 ### Ph0 DSA 拓扑对比研究（已完成，见 §5）
 - 输入：`ds4_kernels.cuh` 的两级选择语义 vs Xing4.1 官方部署插件（vLLM-plugin-FL / SGLang）中
