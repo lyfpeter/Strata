@@ -127,3 +127,7 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# local agent state (never committed)
+/.starFactory/
+/app/host/undefined/
