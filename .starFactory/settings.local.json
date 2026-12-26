@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git commit:*)",
+      "Read(//home/emb/.ssh/**)",
+      "Bash(git config:*)",
+      "Read(//home/emb/**)",
+      "Bash(git merge:*)",
+      "Bash(git checkout:*)",
+      "Bash(git apply:*)",
+      "Bash(python3:*)",
+      "Bash(git push:*)",
+      "Bash(docker cp:*)"
+    ]
+  }
+}
