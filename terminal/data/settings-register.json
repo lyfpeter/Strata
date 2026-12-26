@@ -10131,6 +10131,12 @@
      "line": 950,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 222,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
