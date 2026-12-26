@@ -5,7 +5,7 @@
 - 模型：`/data3/liyf/strata-docker/data/Xing4.1-Preview`（46× BF16 safetensors 分片，共 534 GB）
 - 目标硬件：NVIDIA Tesla T4 15 GiB（sm_75）+ 64 核 Hygon + 503 GiB RAM + /data3 剩余 2.7 TB
 - 前置文档：[`XING4_STRATA_PORT_PLAN.md`](XING4_STRATA_PORT_PLAN.md)（Xing4.0 的适配，已收官）
-- 任务状态：**Ph0 研究中**
+- 任务状态：**已收官（Ph0–Ph4 完成，2026-12-26；见 §6 收官报告）**
 
 ---
 
@@ -251,3 +251,104 @@ MoE（层 3+）：`mlp.gate [256,4096](F32)` + `e_score_correction_bias [256](F3
 **Ph0 结论：适配可行，但不是「零代码直读」，需要一条注意力路径改造线。** 建议 Ph1
 从「复用 dsv41 加载/分层框架 + V3.2 DSA 注意力分支」开始，先在 BF16 直读、32K 上下文、
 greedy 模式下对齐 vLLM 插件输出。
+
+---
+
+## 6. 收官报告（2026-12-26，Ph0–Ph4 全部完成）
+
+> 分支 `Xing4.1`（原 `merge/upstream-0.2.40`，2026-12-26 重命名），HEAD `50cd3d17f`，
+> 已推平 `origin/Xing4.1` 与 `fork/Xing4.1`。常驻服务 8196（Tesla T4，`--experts` 未设 → faster mode）。
+
+### 6.1 阶段结果一览
+
+| 阶段 | 结果 | 关键提交/证据 |
+|---|---|---|
+| Ph0 DSA 拓扑 | ✅ dsv41 与 Xing4.1 同构（V3.2 语义可复用） | §5 对比记录 |
+| Ph1/1.5 加载 | ✅ 46 层 Q6_K-dense 142.92 GiB 单 T4 可载；3 个 CUDA 崩溃修复 | `b627b0479`、`5f2256d11` |
+| Ph2 数值一致性 | ✅ 4 个 V3.2 前向修复，4 层对齐（after_layer 8.8e-5 dense / 1.9e-3 MoE / router 1.5e-8），全模型 greedy 通过 | `3ee7ff2e6` |
+| Ph2 扩展：0.2.44 合并 | ✅ upstream v0.2.44（`464a7bde8`）合入，7 冲突文件解决，Python/引擎回归全绿 | 合并提交 `ab6312b62` |
+| Ph3 量化与常驻 profile | ✅ 定档 e5 faster mode + expert-profile（2026-12-26 A/B 实测） | 本文 §6.3 |
+| Ph4 基准与文档 | ✅ 32K 实测 + 64K/128K 估算（本文 §6.4），Xing4.0 对照（§6.5） | — |
+| MTP 层 45（Ph2 遗留项） | ⚠️ **引擎侧不可达**：详见 §6.6 | — |
+
+### 6.2 数值修复明细（Ph2，commit `3ee7ff2e6`）
+
+1. `v32_absorb` rope 尾段只拷半（64 维只拷 32）；
+2. latent KV 误走 FP8 往返（精度损失）；
+3. `finish()` norm 按 576 全宽（应为按几何）；
+4. rope 频表错误选用 `rope_theta`（应为 `compress_rope_theta`）。
+
+4 层小模型金标对齐（numpy 重实现 vLLM 语义，`ref_L0/ref_chain/ref_layer/ref_lib_moe`）：
+after_attn 1.6e-4 / after_layer 8.8e-5（dense）与 1.9e-3（MoE）/ router 精确 1.5e-8。
+全模型 greedy：中文创意流畅、英文计数 1–20 无误、鸡兔同笼方程正确。
+
+### 6.3 Ph3 常驻档（2026-12-26 A/B 定档）
+
+同一二进制（合并 0.2.44 后，md5 `4deb375d`）同 4 题 greedy：
+
+| 档 | 激活专家 | decode | 质量 |
+|---|---|---|---|
+| **e5（常驻默认）** | 5/8 | **3.1–4.0 tok/s** | 4/4 |
+| e8（`--experts 8`，质量开关） | 8/8 | 2.0–2.2 tok/s | 4/4（表述更细，同样正确） |
+
+- **faster mode 成因**：`experts_per_word`（`ds4_experts_rule.hpp:48`）对 ≤16 GiB 显存
+  （T4 15.64G）默认 5 专家（`kFasterModeVramMax=16G` 命中）；上游文档称 5 专家
+  KL≈0.03 有分布偏移。**满激活手动加 `--experts 8`（速度 −40%）**。
+- **expert-profile**：常驻 profile 带 `--expert-profile /data/xing41/x41-hot-experts.bin`
+  （45×256 u32 命中计数，`save_profile` 停机自动累计写回）。实测 Xing4.1 **专家热度平坦**
+  （top-8/层仅占 15.3% 命中、10534/11520 cell 非零），热晋升收益有限，保留该开关只为让
+  VRAM 有限槽位按热度选取（而非顺序）。
+- 冷启（140 GiB 专家复制进 RAM）**21–26 分钟**，期间服务不可用。
+
+### 6.4 上下文规模与 TTFT（32K 实测，64K/128K 估算）
+
+- **32K（现役）**：短 prompt（12–31 tok）读入 2–6 s（含窗口 prefill）；decode 见 §6.3。
+- **64K/128K（估算，未实测——与 8196 的 T4 互斥，实测一轮需停服约 1 小时）**：
+  dsv41 C1 tight profile 的压缩 KV + indexer 实测口径 **~1.0 KB/token**
+  （`ds4_model.cu:4414` 注释：32K ~0.03 GB、256K ~0.24 GB）→ 64K ≈ 0.06 GB、128K ≈ 0.12 GB，
+  RAM 侧 503 GiB 完全无压力；风险在 **VRAM 侧辅助缓冲（`scores` 等随 `max_context` 线性放大）**
+  与 **CPU-lane 长 prompt prefill 时间线性放大**。需要时把 profile 的 `--max-context`
+  改 65536/131072 实测确认。
+- 1M 原生上下文在 T4 单卡 + CPU lane 上**不设为目标**（R5 决策维持）。
+
+### 6.5 与 Xing4.0（8096 常驻档）对照
+
+| | Xing4.0-29B-A4B（8096） | Xing4.1-285B-A17B（8196） |
+|---|---|---|
+| 激活参数/token | ~4B | ~17B（e5 档 5/8 专家） |
+| decode | **47–49 tok/s greedy**（设备采样 46–49） | **3.1–4.0 tok/s**（CPU lane 主瓶颈） |
+| 3.9K tok prompt TTFT | ~7 s 冷（专家池借给长 prompt 后归还） | 分钟级（窗口 prefill） |
+| 引擎 | `xing4_gguf` 独立家族拷贝 | `dsv41`（DeepSeek-V4.1 cleanroom 改造） |
+| 部署 | 与 8196 共用 T4，两服务互斥 | — |
+
+差距主因是模型规模（29B vs 285B）与专家驻留（T4 显存放得下 vs 140 GiB 在 RAM 由
+CPU lane 逐 token 计算），非引擎实现缺陷。
+
+### 6.6 MTP（层 45）结论与投机解码展望
+
+- **GGUF 内含 MTP 权重**（`blk.45.nextn.*`：eh_proj/enorm/hnorm/shared_head.norm，
+  转换器 `xing41_convert.py` 写入），但引擎激活条件（`ds4_model.cu:700`）要求 DSpark 式
+  元数据（`dspark.block_size` 等）与 `mtp.0.attn.wq_a` 形状的 drafter 权重——Xing4.1 都没有
+  → `n_mtp=0`，层 45 从不进前向。**`--dspark on` 与 `off` 是同一执行路径**（2026-12-26
+  两臂 greedy A/B 实证实：无 drafter 日志、速度等同 3.1–3.5 tok/s、输出实质一致）。
+- **如要走投机解码**：需在 dsv41 实现「标准 DeepSeek MTP 单块 drafter」的前向与 verify 接线
+  （DSpark 框架的 MoE drafter 语义不适用），属新开发工作；Xing4.0 侧 MTP 历史评估
+  （D=1 接受率 56.8% 但 verify 62.3ms/轮太贵，端到端 27.4 < 29.6 tok/s）提示
+  T4 CPU-lane 下端到端收益存疑，动手前先做成本测算。
+
+### 6.7 部署事实速查（2026-12-26）
+
+- 二进制 `/data/xing4/bin/strata-dsv41-x41` md5 `4deb375d`（旧版备份 `*.bak-20261226-*`）；
+  构建目录容器 `/tmp/xing4-cuda-build`（源 `/work/Strata/engine`，ninja target `strata-dsv41`）。
+- 常驻 profile `/work/Strata/terminal/strata-x41-preview-iq4xs-q6k.json`
+  （匹配 `.gitignore` 的 `/terminal/strata-*.json`，不进仓）：
+  `--model /data/xing41/x41-preview-iq4xs-q6k-dense.gguf --max-context 32768 --expert-profile /data/xing41/x41-hot-experts.bin`。
+- tokenizer `/data/xing4/x41-tokenizer/tokenizer`；服务入口
+  `/venv/bin/python3 terminal/strata.py serve --profile <profile> --port 8196`。
+- 0.2.44 合并冲突解决记录：`server.py` 三处保留双方（Xing4 loop-wrap 分支 + upstream 通用
+  路径）；`model_scan/setup/采样测试` 取本仓的 xing4_0 注册；`settings-register.json` 行号按
+  合并后源码实证核对（5195/6557/533 等 grep 验证）。
+- WIP 实验封存于 `b717e03e4`（gpu-mode/peer/decode-graphs、SYCL ESIMD 内核、xing4-family
+  PR 面），后续按实验结论拆分；杂项（`.starFactory/`、`app/host/undefined/`）已清理（`50cd3d17f`）。
+- 验证产物（容器 /tmp）：`x41-mtp-verify.log`（MTP A/B）、`x41-ph3-bench.log`（e5/e8 A/B）、
+  `x41-greedy-verify.sh`（greedy 回归脚本）。
