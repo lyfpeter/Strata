@@ -1,0 +1,69 @@
+#!/bin/bash
+# RSI autoloop: 定时循环的落地脚本（由外部 cron/agent 唤起）。
+# 职责: ①GPU 占用守卫（遇占跳过本轮, 只记录）②8196 不在则拉起 ③record.sh 采集
+#        ④render.py 刷新数据 ⑤看板 HTTP 保活 ⑥状态写 /tmp/rsi/loop-state.json（供看板消费）
+# 退出码: 0=正常完成一轮; 10=GPU 被占跳过; 20=拉起服务失败
+set -u
+PROFILE="/work/Strata/terminal/strata-x41-preview-iq4xs-q6k.json"
+SCRIPTS=/work/Strata/tools/rsi
+STATE=/tmp/rsi/loop-state.json
+TAG="${1:-auto}"
+
+json_state() {  # $1=status $2=note
+  python3 - "$1" "$2" "$TAG" <<'PY'
+import json, sys, time
+s = {"status": sys.argv[1], "note": sys.argv[2], "tag": sys.argv[3],
+     "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+try:
+    prev = json.load(open("/tmp/rsi/loop-state.json"))
+    hist = prev.get("history", [])
+    hist.append({"ts": s["ts"], "status": s["status"], "note": s["note"][:120]})
+    s["history"] = hist[-40:]
+except Exception:
+    s["history"] = []
+json.dump(s, open("/tmp/rsi/loop-state.json", "w"), ensure_ascii=False, indent=1)
+PY
+}
+
+# ① 看板 HTTP 保活（独立 8310, 不占 GPU）
+curl -sS -m 2 http://127.0.0.1:8310/index.html >/dev/null 2>&1 || {
+  cd /tmp/rsi/public && setsid python3 -m http.server 8310 --bind 0.0.0.0 >/tmp/rsi-dashboard-http.log 2>&1 &
+}
+
+# ② GPU 占用守卫: 有 compute app 挂着 = 别人的实验 → 跳过（策略 1A）
+APPS=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c . || true)
+if [ "${APPS:-0}" -gt 0 ]; then
+  # 例外: 自己人——8196 的 strata-dsv41-x41（profile exe）
+  OWN_PID=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | grep -c "strata-dsv41-x41" || true)
+  if [ "${OWN_PID:-0}" -eq 0 ]; then
+    NOTE="GPU 被 ${APPS} 个外来进程占用，跳过本轮（$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader 2>/dev/null | head -2 | tr '\n' ' '))"
+    echo "[autoloop] $NOTE"
+    json_state "skip-gpu-busy" "$NOTE"
+    exit 10
+  fi
+fi
+
+# ③ 8196 健康？不在则拉起（profile 由 strata serve 管理）
+H=$(curl -sS -m 2 http://127.0.0.1:8196/health 2>/dev/null || true)
+case "$H" in
+  *'"loaded": true'*) echo "[autoloop] 8196 ready";;
+  *)
+    echo "[autoloop] 8196 未就绪(响应: ${H:0:60})，拉起 profile 服务…"
+    json_state "starting-service" "拉起 8196（冷启约 20 分钟）"
+    cd /work/Strata && setsid bash -c './terminal/strata.py serve --profile terminal/strata-x41-preview-iq4xs-q6k.json --host 0.0.0.0 --port 8196' >/tmp/rsi-autoloop-serve.log 2>&1 &
+    ;;
+esac
+
+# ④ 采集（record.sh 内部等就绪上限 30 分钟; 冷启全程 >30min 时本轮会超时但下轮接着采）
+json_state "collecting" "record.sh ${TAG}"
+bash "$SCRIPTS/record.sh" "$PROFILE" "$TAG"
+RC=$?
+
+# ⑤ 渲染 + 看板数据更新
+python3 "$SCRIPTS/render.py"
+if [ $RC -eq 0 ]; then
+  json_state "ok" "采集完成 tag=${TAG}"
+else
+  json_state "collect-timeout" "record.sh rc=${RC}(服务未在窗口内就绪或锚点失败), 下轮重试"
+fi
+exit 0

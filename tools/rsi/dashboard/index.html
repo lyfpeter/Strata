@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>RSI · Xing4.1 自回归看板</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --line:#2a2f3a; --txt:#d7dce4; --dim:#7a8494; --ok:#3fb96f; --warn:#e0a93e; --bad:#e05c5c; --acc:#5b9dff; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--txt); font:14px/1.5 "SF Mono",Consolas,Menlo,monospace; padding:20px; }
+  h1 { font-size:18px; font-weight:600; }
+  h1 .sub { color:var(--dim); font-size:12px; font-weight:400; margin-left:12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:14px; margin:16px 0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px; }
+  .card h2 { font-size:12px; color:var(--dim); font-weight:400; margin-bottom:10px; letter-spacing:.08em; }
+  .kv { display:flex; justify-content:space-between; padding:3px 0; font-size:13px; }
+  .kv b { font-weight:600; }
+  .num { font-size:22px; font-weight:600; color:var(--acc); }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th { text-align:left; color:var(--dim); font-weight:400; padding:6px 8px; border-bottom:1px solid var(--line); }
+  td { padding:6px 8px; border-bottom:1px solid #20242e; }
+  tr.drift td { background:rgba(224,92,92,.08); }
+  .tag-drift { color:var(--bad); } .tag-same { color:var(--ok); } .tag-first { color:var(--dim); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; border:1px solid var(--line); color:var(--dim); margin:2px 4px 2px 0; }
+  svg { display:block; width:100%; height:220px; }
+  .legend { font-size:11px; color:var(--dim); margin-top:6px; }
+  .footer { color:var(--dim); font-size:11px; margin-top:18px; }
+  #err { color:var(--bad); font-size:12px; display:none; }
+</style>
+</head>
+<body>
+<h1>RSI · Xing4.1 自回归看板 <span class="sub" id="meta">loading…</span></h1>
+<div id="err"></div>
+<div class="grid" id="cards"></div>
+<div class="card"><h2>DECODE TOK/S · 三锚点各轮走势（虚线=漂移轮）</h2><svg id="chart"></svg><div class="legend">○ anchor-1 中文设计 · △ anchor-2 英文计数 · □ anchor-3 鸡兔同笼 · 最新值标注在点旁</div></div>
+<div class="card"><h2>事件流水（每行=一个锚点·一轮采集；点击表头排序）</h2>
+<table id="tbl"><thead><tr><th>时间</th><th>标签</th><th>锚点</th><th>tok/s</th><th>prefill</th><th>md5-8</th><th>漂移</th></tr></thead><tbody></tbody></table></div>
+<div class="footer">数据源 /tmp/rsi/public/rsi-data.json（render.py 生成）· 页面每 30s 自刷新 · 采集: record.sh · 渲染: render.py</div>
+<script>
+const $ = s => document.querySelector(s);
+async function load() {
+  try {
+    const [d, st] = await Promise.all([
+      (await fetch('rsi-data.json?t=' + Date.now())).json(),
+      fetch('loop-state.json?t=' + Date.now()).then(r => r.ok ? r.json() : null).catch(() => null),
+    ]);
+    if (!d.events.length) { $('#err').textContent = '无事件数据（等服务恢复后 record.sh 采集）'; $('#err').style.display='block'; }
+    const loopNote = st ? ` · 循环: <b style="color:${st.status==='ok'?'var(--ok)':'var(--warn)'}">${st.status}</b> (${st.ts}) ${st.note||''}` : '';
+    $('#meta').innerHTML = `${d.engine_note} · 更新 ${d.generated_at} · ${d.events.length} 锚点事件${loopNote}`;
+    renderCards(d); renderChart(d); renderTable(d.events);
+  } catch (e) {
+    $('#err').textContent = 'rsi-data.json 加载失败: ' + e; $('#err').style.display = 'block';
+  }
+}
+function renderCards(d) {
+  const evs = d.events;
+  const last = {};
+  evs.forEach(e => { last[e.anchor] = e; });
+  let drifty = evs.filter(e => e.drift === 'drift').length;
+  const rounds = new Set(evs.map(e => e.stamp)).size;
+  const latest = Object.values(last);
+  const med = a => { const s = a.filter(x=>x).sort((x,y)=>x-y); return s.length ? s[Math.floor(s.length/2)] : null; };
+  const cards = [
+    { t:'当前 DECODE', v: med(latest.map(e=>e.tok_s)), u:'tok/s（三锚点中位）' },
+    { t:'PREFILL', v: med(latest.map(e=>e.prefill_tok_s)), u:'tok/s（短 prompt）' },
+    { t:'采集轮数', v: rounds, u:`${evs.length} 锚点事件` },
+    { t:'漂移事件', v: drifty, u: drifty ? '需要人工裁决 ⚠' : '全部一致 ✓' },
+  ];
+  $('#cards').innerHTML = cards.map(c => `<div class="card"><h2>${c.t}</h2><div class="num">${c.v ?? '—'}</div><div class="kv"><span>${c.u}</span></div></div>`).join('');
+}
+function renderChart(d) {
+  const evs = d.events;
+  const svg = $('#chart'); const W = svg.clientWidth || 900, H = 220, P = 34;
+  if (!evs.length) return;
+  const xs = [...new Set(evs.map(e => e.stamp))].sort();
+  const xi = s => P + (xs.indexOf(s)) * (W - 2*P) / Math.max(xs.length - 1, 1);
+  const vals = evs.map(e => e.tok_s).filter(v => v);
+  const lo = Math.min(...vals)*0.9, hi = Math.max(...vals)*1.05;
+  const yi = v => H - P - (v - lo) * (H - 2*P) / (hi - lo || 1);
+  const marks = {1:'○',2:'△',3:'□'};
+  let out = '';
+  for (let g = lo; g <= hi; g += (hi-lo)/4) out += `<line x1="${P}" y1="${yi(g)}" x2="${W-P}" y2="${yi(g)}" stroke="#222733" stroke-width="1"/><text x="4" y="${yi(g)+4}" fill="#7a8494" font-size="10">${g.toFixed(1)}</text>`;
+  xs.forEach((s,i) => { if (i % Math.ceil(xs.length/8) === 0 || i === xs.length-1) out += `<text x="${xi(s)}" y="${H-8}" fill="#7a8494" font-size="9" text-anchor="middle">${s.slice(5)}</text>`; });
+  for (const a of [1,2,3]) {
+    const es = evs.filter(e => e.anchor === a).sort((x,y) => xs.indexOf(x.stamp) - xs.indexOf(y.stamp));
+    let path = '', px, py;
+    es.forEach((e,i) => {
+      if (e.tok_s == null) return;
+      const x = xi(e.stamp), y = yi(e.tok_s);
+      path += (path ? (e.drift==='drift' ? ' M' : ' L') : 'M') + x.toFixed(1) + ',' + y.toFixed(1);
+      out += `<text x="${x+3}" y="${y-4}" font-size="9" fill="${e.drift==='drift'?'#e05c5c':'#8a94a6'}">${marks[a]}</text>`;
+      if (e.drift === 'drift') out += `<circle cx="${x}" cy="${y}" r="3" fill="none" stroke="#e05c5c"/>`;
+      if (es.indexOf(e) === es.length-1) out += `<text x="${x+6}" y="${y+12}" font-size="10" fill="#5b9dff">${e.tok_s}</text>`;
+      px = x; py = y;
+    });
+    out += `<path d="${path}" fill="none" stroke="#5b9dff" stroke-width="1.4" ${1?'':'stroke-dasharray="4"'}/>`;
+  }
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.innerHTML = out;
+}
+function renderTable(evs) {
+  const tb = $('#tbl tbody');
+  tb.innerHTML = evs.slice().reverse().map(e => `<tr class="${e.drift==='drift'?'drift':''}">
+    <td>${e.ts||e.stamp}</td><td><span class="pill">${e.tag||''}</span></td><td>a${e.anchor}</td>
+    <td>${e.tok_s ?? '—'}</td><td>${e.prefill_tok_s ?? '—'}</td>
+    <td>${e.md5_8}</td><td class="tag-${e.drift}">${{drift:'漂移 ⚠',same:'一致',first:'首采'}[e.drift]||'—'}</td></tr>`).join('');
+}
+load(); setInterval(load, 30000);
+</script>
+</body>
+</html>
