@@ -30,13 +30,25 @@ curl -sS -m 2 http://127.0.0.1:8310/index.html >/dev/null 2>&1 || {
   cd /tmp/rsi/public && setsid python3 -m http.server 8310 --bind 0.0.0.0 >/tmp/rsi-dashboard-http.log 2>&1 &
 }
 
-# ② GPU 占用守卫: 有 compute app 挂着 = 别人的实验 → 跳过（策略 1A）
-APPS=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c . || true)
-if [ "${APPS:-0}" -gt 0 ]; then
-  # 例外: 自己人——8196 的 strata-dsv41-x41（profile exe）
-  OWN_PID=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | grep -c "strata-dsv41-x41" || true)
-  if [ "${OWN_PID:-0}" -eq 0 ]; then
-    NOTE="GPU 被 ${APPS} 个外来进程占用，跳过本轮（$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader 2>/dev/null | head -2 | tr '\n' ' '))"
+# ② GPU 占用守卫（策略 1A）: 自有 = 容器内存在 dsv41 引擎进程（8196/8097 都算自家人不互杀）
+#    注意 nvidia-smi 的 pid 是宿主机 namespace 视角（容器内 [Not Found]），进程名匹配不可靠 → 改判容器内进程
+if pgrep -f "strata-dsv41.*--serve" >/dev/null 2>&1; then
+  # 有 dsv41 在跑：若 8196 健康则继续采集；否则是别端口的自家实验（如 8097 sanitizer）→ 尊重互斥跳过
+  H0=$(curl -sS -m 2 http://127.0.0.1:8196/health 2>/dev/null || true)
+  case "$H0" in
+    *'"loaded": true'*) echo "[autoloop] 8196 ready（自有引擎在跑）";;
+    *)
+      OTHER=$(pgrep -af "strata-dsv41.*--serve" | head -2 | tr '\n' ' ')
+      NOTE="另有自家 dsv41 实验占卡（非 8196），跳过本轮: ${OTHER:0:140}"
+      echo "[autoloop] $NOTE"
+      json_state "skip-gpu-busy" "$NOTE"
+      exit 10;;
+  esac
+else
+  # 容器内无 dsv41：还有别的进程占 GPU 吗？
+  APPS=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c . || true)
+  if [ "${APPS:-0}" -gt 0 ]; then
+    NOTE="GPU 被 ${APPS} 个外来进程占用（宿主机 ns pid: $(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr '\n' ' ')）"
     echo "[autoloop] $NOTE"
     json_state "skip-gpu-busy" "$NOTE"
     exit 10

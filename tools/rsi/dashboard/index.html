@@ -33,7 +33,8 @@
 <div class="grid" id="cards"></div>
 <div class="card"><h2>DECODE TOK/S · 三锚点各轮走势（虚线=漂移轮）</h2><svg id="chart"></svg><div class="legend">○ anchor-1 中文设计 · △ anchor-2 英文计数 · □ anchor-3 鸡兔同笼 · 最新值标注在点旁</div></div>
 <div class="card"><h2>事件流水（每行=一个锚点·一轮采集；点击表头排序）</h2>
-<table id="tbl"><thead><tr><th>时间</th><th>标签</th><th>锚点</th><th>tok/s</th><th>prefill</th><th>md5-8</th><th>漂移</th></tr></thead><tbody></tbody></table></div>
+<table id="tbl"><thead><tr><th>时间</th><th>标签</th><th>锚点</th><th>tok/s</th><th>prefill</th><th>TTFT</th><th>md5-8</th><th>漂移</th></tr></thead><tbody></tbody></table></div>
+<div class="card" id="hwcard"><h2>轮级硬件快照（/metrics，最新一轮）</h2><div id="hw"></div></div>
 <div class="footer">数据源 /tmp/rsi/public/rsi-data.json（render.py 生成）· 页面每 30s 自刷新 · 采集: record.sh · 渲染: render.py</div>
 <script>
 const $ = s => document.querySelector(s);
@@ -46,7 +47,7 @@ async function load() {
     if (!d.events.length) { $('#err').textContent = '无事件数据（等服务恢复后 record.sh 采集）'; $('#err').style.display='block'; }
     const loopNote = st ? ` · 循环: <b style="color:${st.status==='ok'?'var(--ok)':'var(--warn)'}">${st.status}</b> (${st.ts}) ${st.note||''}` : '';
     $('#meta').innerHTML = `${d.engine_note} · 更新 ${d.generated_at} · ${d.events.length} 锚点事件${loopNote}`;
-    renderCards(d); renderChart(d); renderTable(d.events);
+    renderCards(d); renderChart(d); renderTable(d.events); renderHw(d);
   } catch (e) {
     $('#err').textContent = 'rsi-data.json 加载失败: ' + e; $('#err').style.display = 'block';
   }
@@ -101,8 +102,22 @@ function renderTable(evs) {
   const tb = $('#tbl tbody');
   tb.innerHTML = evs.slice().reverse().map(e => `<tr class="${e.drift==='drift'?'drift':''}">
     <td>${e.ts||e.stamp}</td><td><span class="pill">${e.tag||''}</span></td><td>a${e.anchor}</td>
-    <td>${e.tok_s ?? '—'}</td><td>${e.prefill_tok_s ?? '—'}</td>
+    <td>${e.tok_s ?? '—'}</td><td>${e.prefill_tok_s ?? '—'}</td><td>${e.ttft_s != null ? e.ttft_s + 's' : '—'}</td>
     <td>${e.md5_8}</td><td class="tag-${e.drift}">${{drift:'漂移 ⚠',same:'一致',first:'首采'}[e.drift]||'—'}</td></tr>`).join('');
+}
+function renderHw(d) {
+  const rounds = d.rounds || {};
+  const keys = Object.keys(rounds).sort();
+  const last = keys.length ? rounds[keys[keys.length-1]] : null;
+  if (!last || last.gpu_util == null) { $('#hw').innerHTML = '<span style="color:var(--dim)">暂无 /metrics 快照（下轮采集起生效）</span>'; return; }
+  $('#hw').innerHTML = `<div class="kv"><span>GPU util</span><b>${last.gpu_util}%</b></div>
+    <div class="kv"><span>GPU 温度 / 功耗</span><b>${last.gpu_temp}°C · ${last.gpu_power}/${last.gpu_power_limit ?? '?'}W</b></div>
+    <div class="kv"><span>CPU / RAM</span><b>${last.cpu_pct}%</b></div>
+    <div class="kv"><span>PCIe</span><b>${last.pcie_note||'—'}</b></div>
+    <div class="kv"><span>TTFT（最近请求）</span><b>${last.last_ttft_s != null ? last.last_ttft_s+'s' : '—'}</b></div>
+    <div class="kv"><span>草稿 offered/accepted</span><b>${last.last_drafts ?? '—'}</b></div>
+    <div class="kv"><span>prompt 复用</span><b>${last.last_reused ?? '—'}</b></div>
+    <div class="kv"><span>drafting</span><b>${last.drafting ?? '—'}</b></div>`;
 }
 load(); setInterval(load, 30000);
 </script>

@@ -42,15 +42,37 @@ def parse_round(d):
             elif ln.startswith("- vram before:"): meta["vram_before"] = ln.split(":",1)[1].strip()
     except FileNotFoundError:
         pass
+    # /metrics 快照 → 轮级硬件/TTFT 指标
+    mf = os.path.join(d, "metrics.json")
+    if os.path.exists(mf):
+        try:
+            m = json.load(open(mf))
+            hw = m.get("hardware", {})
+            reqs = m.get("requests", [])
+            meta["gpu_util"] = hw.get("gpu_util"); meta["gpu_temp"] = hw.get("gpu_temp")
+            meta["gpu_power"] = hw.get("gpu_power"); meta["cpu_pct"] = hw.get("cpu")
+            meta["pcie_note"] = f"x{hw.get('gpu_pcie_width')}/x{hw.get('gpu_pcie_width_max')} gen{hw.get('gpu_pcie_gen')}/{hw.get('gpu_pcie_gen_max')}"
+            if reqs:
+                r0 = reqs[0]
+                meta["last_ttft_s"] = r0.get("first_engine_token_s")
+                meta["last_drafts"] = f"{r0.get('drafts_offered')}/{r0.get('drafts_accepted')}"
+                meta["last_reused"] = f"{r0.get('reused')}/{r0.get('prompt_tokens')}"
+            meta["drafting"] = m.get("engine", {}).get("drafting")
+        except Exception:
+            pass
     out = []
     for n in (1, 2, 3):
         f = os.path.join(d, f"resp-{n}.json")
         if not os.path.exists(f): continue
         try:
             r = json.load(open(f))
+            if "error" in r or not r.get("choices"):
+                continue   # 失败响应（引擎重启窗口等）: 不产生事件
             t = r.get("timings", {})
             u = r.get("usage", {})
             c = r["choices"][0]["message"]["content"]
+            if not c or not u.get("completion_tokens"):
+                continue   # 空输出（截断/挂掉）: 同样跳过
             out.append({
                 "key": event_key(stamp, tag, n),
                 "ts": time.strftime("%Y-%m-%d %H:%M", time.strptime(stamp, "%Y%m%d-%H%M%S")),
@@ -58,6 +80,7 @@ def parse_round(d):
                 "tok_s": t.get("predicted_per_second"),
                 "prefill_tok_s": t.get("prompt_per_second"),
                 "prompt_ms": t.get("prompt_ms"),
+                "ttft_s": meta.get("last_ttft_s") if n == 3 else None,
                 "completion_tokens": u.get("completion_tokens"),
                 "md5_8": hashlib.md5(c.encode()).hexdigest()[:8],
                 "draft_accepted": t.get("draft_n_accepted"),

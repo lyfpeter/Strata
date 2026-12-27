@@ -117,12 +117,27 @@ run_anchor 1 "$ANCHOR_1" "$ANCHOR_1_MAX"
 run_anchor 2 "$ANCHOR_2" "$ANCHOR_2_MAX"
 run_anchor 3 "$ANCHOR_3" "$ANCHOR_3_MAX"
 
-# ---- VRAM 峰值（请求后）----
+# ---- VRAM 峰值（请求后）+ /metrics 快照（TTFT/GPU util/温度/功耗/PCIe/drafts/缓存）----
 nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | head -1 > "$OUT/vram-after.txt" || true
+curl -sS -m 5 "http://127.0.0.1:${PORT}/metrics" > "$OUT/metrics.json" 2>/dev/null || true
 
 {
   echo ""
   echo "vram after: $(cat "$OUT/vram-after.txt" 2>/dev/null || echo n/a)"
+  python3 - "$OUT/metrics.json" <<'PY' 2>/dev/null || true
+import json, sys
+m = json.load(open(sys.argv[1]))
+hw = m.get("hardware", {})
+reqs = m.get("requests", [])
+live = m.get("live", {})
+print(f"- hardware: gpu_util={hw.get('gpu_util')}% temp={hw.get('gpu_temp')}C power={hw.get('gpu_power')}/{hw.get('gpu_power_limit')}W pcie=x{hw.get('gpu_pcie_width')}@gen{hw.get('gpu_pcie_gen')} (max x{hw.get('gpu_pcie_width_max')}@gen{hw.get('gpu_pcie_gen_max')}) cpu={hw.get('cpu')}% ram={round(hw.get('ram_used',0)/2**30)}/{round(hw.get('ram_total',0)/2**30)}G")
+if reqs:
+    r = reqs[0]   # 最近一次请求（本锚点末尾）
+    print(f"- last_req: ttft={r.get('first_engine_token_s')}s prompt_ms={r.get('prompt_ms')} decode_tok_s={r.get('decode_tok_s')} drafts={r.get('drafts_offered')}/{r.get('drafts_accepted')} reused={r.get('reused')}/{r.get('prompt_tokens')} reasoning_recov={r.get('reasoning_recoveries')}")
+print(f"- live_mean: tok_s_mean={live.get('tok_s_mean')} prefill_mean={live.get('prefill_tok_s_mean')}")
+eng = m.get("engine", {})
+print(f"- engine: kv={eng.get('kv')} kv_resident={eng.get('kv_resident')} expert_slots={eng.get('expert_slots')} vram_experts={eng.get('ram_experts','-')}/cpu_experts={eng.get('cpu_experts','-')} drafting={eng.get('drafting')}")
+PY
 } >> "$OUT/summary.txt"
 
 echo ""
