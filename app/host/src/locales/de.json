@@ -3692,5 +3692,10 @@
   "s9215": "„{0}“ aus Ihrer Bibliothek entfernen?",
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
-  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut."
+  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
+  "ncgsq1": "Empfohlen · 99,9 % Grundqualität",
+  "ncgsq2": "Nahezu verlustfrei · 99,8 % Grundqualität",
+  "ncgsq3": "Ausgewogen · 98,7 % Qualität (~95 % bei 32 GB VRAM)",
+  "ncgsq4": "Kompakt · passt in 32 GB VRAM",
+  "ncgsq5": "Empfohlen · 26,2 GiB, passt problemlos in 32 GB VRAM"
 }

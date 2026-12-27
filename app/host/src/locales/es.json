@@ -3692,5 +3692,10 @@
   "s9215": "¿Quitar \"{0}\" de tu biblioteca?",
   "s9216": "Compartir en la red local",
   "s9217": "Cambia entre versiones instaladas del motor o elimina las que no uses.",
-  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo."
+  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo.",
+  "ncgsq1": "Recomendado · 99,9 % de calidad base",
+  "ncgsq2": "Casi sin pérdida · 99,8 % de calidad base",
+  "ncgsq3": "Equilibrado · 98,7 % de calidad (~95 % con 32 GB de VRAM)",
+  "ncgsq4": "Compacto · cabe en 32 GB de VRAM",
+  "ncgsq5": "Recomendado · 26,2 GiB, cabe fácilmente en 32 GB de VRAM"
 }
