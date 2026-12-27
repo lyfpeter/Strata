@@ -819,7 +819,7 @@ struct Chunk {
     bool borrow = false;
     uint8_t* own = nullptr;
     float *h = nullptr, *x = nullptr, *acc = nullptr, *qr = nullptr, *kvr = nullptr, *ckr = nullptr, *cgr = nullptr,
-          *latent = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
+          *latent = nullptr, *lat_head = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
           *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr, *pre = nullptr, *glog = nullptr, *rw = nullptr,
           *sg = nullptr, *su = nullptr, *y = nullptr, *eg_x = nullptr, *eg_kv = nullptr;
@@ -3183,7 +3183,10 @@ struct Model::Impl {
 #endif
         const int rule_chunk = prefill_chunk_default(own_default, gpu_expert_share(), gguf_copy, file_experts, hip_build, vmin_bytes, kVlRows, multi_tp, defaults_026());
         chunk = prompt_par ? (o.prefill_chunk >= 0 ? o.prefill_chunk : rule_chunk) : 0;
-        if (g.variant == 1) chunk = 0;   // (v32) the chunk path keeps V4.1's attention; prompts run in windows
+        // (v32) the chunk path now carries V3.2's attention branch as well: opt in with DS4_V32_CHUNK=1
+        // (the default stays the window path, bit for bit)
+        static const bool v32_chunk = std::getenv("DS4_V32_CHUNK") != nullptr && std::atoi(std::getenv("DS4_V32_CHUNK")) != 0;
+        if (g.variant == 1 && !v32_chunk) chunk = 0;
         if (prompt_par && o.prefill_chunk < 0 && rule_chunk == 4096 && gguf_copy)
             std::fprintf(stderr, "ds4: prompts in chunks of 4096 tokens (the experts are copied into RAM, %.0f GiB of graphics memory; --prefill-chunk N changes it)\n",
                          (double) vmin_bytes / (double) (1ull << 30));
@@ -4364,6 +4367,7 @@ struct Model::Impl {
                      ehd = (size_t) pk.eg_hd;
         if (part & 1) {
             put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
+            if (g.variant == 1) put(c.lat_head, A * HQ);   // (v32: the sparse attention's per-head latent rows)
             put(c.oa16, A * OG * g.o_lora), put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
             put(c.bm, AI * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
             if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
@@ -4488,7 +4492,7 @@ struct Model::Impl {
                 const bool gb10 = gg::iq::device_is_gb10();
                 if ((slab_force_base_ || (unified && !gb10) || a_mb_env != 0) && env < 0) env = 0;   // (no automatic growth on non-GB10 unified GPUs, or when STRATA_DS4_A_MB chose the base)
                 // per row: c.q + c.o (float), c.o16 (half), c.oa (float), c.oa16 (half)
-                const double bpr = (double) c.HQ * 10.0 + (double) c.OG * (double) g.o_lora * 6.0;
+                const double bpr = (double) c.HQ * (g.variant == 1 ? 14.0 : 10.0) + (double) c.OG * (double) g.o_lora * 6.0;
                 double spare = 1e18;   // the expert tier off (--vram-experts 0): the buffers cost no expert
                 double share = 0.0;    // the share of the routed experts the cards hold (0 with the tier off)
                 if (o.vram_experts > 0.0) {
@@ -12333,9 +12337,8 @@ struct Model::Impl {
         dump_sub(d, "attn_x", l.il, p0, T, c.x, (size_t) T * D * 4);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         prof_mark(d, 5);
-        if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
-                         !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
-            return false;
+        if (!kv_only && !gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err)) return false;
+        if ((!kv_only || g.variant == 1) && !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)) return false;
         // (v32 has no compressor: every layer's full KV is its own latent rows)
         if (l.kv_src && g.variant != 1 && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (l.kv_src && g.variant != 1 && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
@@ -12360,7 +12363,17 @@ struct Model::Impl {
             fk.quant = g.variant == 1 ? 0 : 1;   // (V3.2: BF16 rows, no RT - attn_core's rule)
             fk.dst = c.ext + (size_t) g.win * HD;
             fk.dst_stride = HD;
-            finish(c.kvr, T, HD, HD, fk, s);
+            if (g.variant == 1) {
+                // V3.2's norm covers the latent only (512); the rope tail rotates along, un-normed - attn_core's split
+                Finish fl = fk;
+                fl.rd = 0;
+                finish(c.kvr, T, HD - g.rd, HD, fl, s);
+                Finish ft = fk;
+                ft.w = nullptr;
+                ft.dst = fk.dst + (HD - g.rd);
+                finish(c.kvr + (HD - g.rd), T, g.rd, HD, ft, s);
+            } else
+                finish(c.kvr, T, HD, HD, fk, s);
             // the states kept on the way (feed_mark, feed_marks): the ring as it was before each row snap_t - the old
             // ring, then the chunk's rows before it
             for (int i = 0; snap && i < wp.snap_n; ++i) {
@@ -12371,6 +12384,25 @@ struct Model::Impl {
             }
             ext_to_ring(c.ext, l.win, p0, g.win, T, HD, s, nullptr);
         }
+        if (kv_only && g.variant == 1 && l.kv_src) {
+            // (v32 kv_only: the cache rows are the KV itself - finish them here as attn_core does)
+            Finish fk;
+            fk.w = l.kv_norm;
+            fk.eps = g.eps;
+            fk.rd = g.rd;
+            fk.pos = (int) p0;
+            fk.freqs = freqs;
+            fk.quant = 0;
+            fk.dst = c.ext + (size_t) g.win * HD;
+            fk.dst_stride = HD;
+            Finish fl = fk;
+            fl.rd = 0;
+            finish(c.kvr, T, HD - g.rd, HD, fl, s);
+            Finish ft = fk;
+            ft.w = nullptr;
+            ft.dst = fk.dst + (HD - g.rd);
+            finish(c.kvr + (HD - g.rd), T, g.rd, HD, ft, s);
+        }
         const uint8_t* ckv = nullptr;
         const long long ss = (long long) o.max_context + 64;
         if (l.ratio > 0) {
@@ -12380,7 +12412,11 @@ struct Model::Impl {
             const int ng = (int) std::max<int64_t>(0, g_end - g_first);
             const float* latent = c.latent;
             if (l.kv_src) {
-                if (R == 1) {
+                if (g.variant == 1) {
+                    // (v32: every layer's cache is its own BF16 rows - copy the finished rows [0, T) to p0)
+                    CK(cudaMemcpyAsync(sr.ckv[(size_t) l.dev] + (size_t) p0 * ckv_rb(), c.ext,
+                                       (size_t) T * ckv_rb(), cudaMemcpyDeviceToDevice, s));
+                } else if (R == 1) {
                     Finish fc;
                     fc.w = l.c_norm;
                     fc.eps = g.eps;
@@ -12406,19 +12442,27 @@ struct Model::Impl {
             if (l.ix_src) {
                 Src& ks = srcs[(size_t) l.ik_src];
                 if (l.owns_k && ng > 0) {
-                    x3::rows_f16(latent, HD, nullptr, ng, HD, c.lat16, s);
-                    if (!gemm(d, c, l.i_wk, c.lat16, HD, ng, c.ikr, g.ix_hd, 0.0f, err)) return false;
                     Finish fi;
                     fi.w = l.ik_norm;
                     fi.eps = g.eps;
                     fi.rd = g.rd;
-                    fi.pos = (int) (g_first * R);
-                    fi.pos_step = R;
                     fi.freqs = freqs;
                     fi.quant = 3;
                     fi.pdst = ks.ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
                     fi.pdst_stride = (long long) ik_rb();
-                    finish(c.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
+                    if (g.variant == 1) {
+                        // V3.2: the keys are wk(x) - the layer's input, not the latent - one row a token
+                        if (!gemm(d, c, l.i_wk, c.x16, D, T, c.ikr, g.ix_hd, 0.0f, err)) return false;
+                        fi.pos = (int) p0;
+                        fi.pos_step = 1;
+                        finish(c.ikr, T, g.ix_hd, g.ix_hd, fi, s);
+                    } else {
+                        x3::rows_f16(latent, HD, nullptr, ng, HD, c.lat16, s);
+                        if (!gemm(d, c, l.i_wk, c.lat16, HD, ng, c.ikr, g.ix_hd, 0.0f, err)) return false;
+                        fi.pos = (int) (g_first * R);
+                        fi.pos_step = R;
+                        finish(c.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
+                    }
                 }
                 if (clen_max > 0 && !kv_only) {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
@@ -12480,7 +12524,8 @@ struct Model::Impl {
                 fc.quant = 2;
                 fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
-                finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
+                if (g.variant != 1)   // (v32: the BF16 rows were written by the copy above)
+                    finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
                 if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
                     const int slot = wp.k % 2;  // they took the chunk before last's)
                     if (wp.k >= 2)
@@ -12510,13 +12555,26 @@ struct Model::Impl {
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
-            Finish fr;
-            fr.rd = g.rd;
-            fr.pos = (int) (p0 + a0);
-            fr.vpp = NHL;
-            fr.freqs = freqs;
-            finish(c.q, na * NHL, HD, HD, fr, s);
+            if (g.variant == 1) {
+                // V3.2: wq_b's [heads*192] (nope 128 + rope 64), the rope part rotated, then W_UK's absorb
+                if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.o, NHL * 192, 0.0f, err))
+                    return false;
+                Finish fr;
+                fr.rd = g.rd;
+                fr.pos = (int) (p0 + a0);
+                fr.vpp = NHL;
+                fr.freqs = freqs;
+                finish(c.o, na * NHL, 192, 192, fr, s);
+                v32_absorb((const uint16_t*) l.wkv_b.raw, c.o, NHL, na, c.q, s);
+            } else {
+                if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+                Finish fr;
+                fr.rd = g.rd;
+                fr.pos = (int) (p0 + a0);
+                fr.vpp = NHL;
+                fr.freqs = freqs;
+                finish(c.q, na * NHL, HD, HD, fr, s);
+            }
             prof_mark(d, 8);
             if (a0 == 0 && na == T) dump_sub(d, "q", l.il, p0, T, c.q, (size_t) T * HQ * 4);
             AttnRows ar;
@@ -12526,19 +12584,31 @@ struct Model::Impl {
             ar.win = g.win;
             ar.R = l.ratio;
             ar.kcap = g.ix_topk;
-            sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
-                        na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, 0, &d.attn_scr);   // (a short last slab)
-            prof_mark(d, 9);
+            if (g.variant == 1) {
+                // V3.2: 576-value rows (latent 512 + rotated tail 64), no window rows, no sink; the scale is
+                // qk_head_dim^-0.5 * yarn mscale^2 (192 and factor 32 for Xing4.1 -> 0.13086)
+                const float ms = (float) (g.factor > 1.0 ? 0.1 * std::log(g.factor) + 1.0 : 1.0);
+                sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, nullptr, NHL, HD,
+                            na, (float) (std::pow(192.0, -0.5) * (double) ms * ms), c.lat_head, s, kKvBf16, 0, nullptr);
+                prof_mark(d, 9);
+                if (a0 == 0 && na == T)
+                    dump_sub(d, "o_lat", l.il, p0, T, c.lat_head, (size_t) T * NHL * 512 * 4);
+                v32_output((const uint16_t*) l.wkv_b.raw, c.lat_head, NHL, na, c.o, HQ, s);
+            } else {
+                sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
+                            na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, 0, &d.attn_scr);   // (a short last slab)
+                prof_mark(d, 9);
+                Finish fo;
+                fo.rd = g.rd;
+                fo.pos = (int) (p0 + a0);
+                fo.vpp = NHL;
+                fo.freqs = freqs;
+                fo.inverse = 1;
+                fo.quant = 1;
+                finish(c.o, na * NHL, HD, HD, fo, s);
+                if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
+            }
             if (a0 == 0 && na == T) dump_sub(d, "o", l.il, p0, T, c.o, (size_t) T * HQ * 4);
-            Finish fo;
-            fo.rd = g.rd;
-            fo.pos = (int) (p0 + a0);
-            fo.vpp = NHL;
-            fo.freqs = freqs;
-            fo.inverse = 1;
-            fo.quant = 1;
-            finish(c.o, na * NHL, HD, HD, fo, s);
-            if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
             x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
             if (g.variant == 1) {   // V3.2: one plain o_proj over the whole head span
                 if (!gemm(d, c, l.wo, c.o16, HQ, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
