@@ -33,7 +33,7 @@
 <div class="grid" id="cards"></div>
 <div class="card"><h2>DECODE TOK/S · 三锚点各轮走势（虚线=漂移轮）</h2><svg id="chart"></svg><div class="legend">○ anchor-1 中文设计 · △ anchor-2 英文计数 · □ anchor-3 鸡兔同笼 · 最新值标注在点旁</div></div>
 <div class="card"><h2>事件流水（每行=一个锚点·一轮采集；点击表头排序）</h2>
-<table id="tbl"><thead><tr><th>时间</th><th>标签</th><th>锚点</th><th>tok/s</th><th>prefill</th><th>TTFT</th><th>md5-8</th><th>漂移</th></tr></thead><tbody></tbody></table></div>
+<table id="tbl"><thead><tr><th>时间</th><th>标签</th><th>锚点</th><th>tok/s</th><th>prefill</th><th>TTFT</th><th>md5-8</th><th>漂移</th><th>裁判</th></tr></thead><tbody></tbody></table></div>
 <div class="card" id="hwcard"><h2>轮级硬件快照（/metrics，最新一轮）</h2><div id="hw"></div></div>
 <div class="footer">数据源 /tmp/rsi/public/rsi-data.json（render.py 生成）· 页面每 30s 自刷新 · 采集: record.sh · 渲染: render.py</div>
 <script>
@@ -100,10 +100,15 @@ function renderChart(d) {
 }
 function renderTable(evs) {
   const tb = $('#tbl tbody');
-  tb.innerHTML = evs.slice().reverse().map(e => `<tr class="${e.drift==='drift'?'drift':''}">
+  tb.innerHTML = evs.slice().reverse().map(e => {
+    const j = e.judge;
+    const judgeCell = j ? `<span class="tag-${j.verdict==='equivalent'?'same':'drift'}">${j.verdict} ${(j.confidence!=null?(j.confidence+''): '')}${(j.reason?'':'')}</span>` : '';
+    return `<tr class="${e.drift==='drift'?'drift':''}">
     <td>${e.ts||e.stamp}</td><td><span class="pill">${e.tag||''}</span></td><td>a${e.anchor}</td>
     <td>${e.tok_s ?? '—'}</td><td>${e.prefill_tok_s ?? '—'}</td><td>${e.ttft_s != null ? e.ttft_s + 's' : '—'}</td>
-    <td>${e.md5_8}</td><td class="tag-${e.drift}">${{drift:'漂移 ⚠',same:'一致',first:'首采'}[e.drift]||'—'}</td></tr>`).join('');
+    <td>${e.md5_8}</td><td class="tag-${e.drift}">${{drift:'漂移 ⚠',same:'一致',first:'首采','config-arm':'配置臂'}[e.drift]||e.drift}</td>
+    <td title="${j?j.reason:''}">${judgeCell}</td></tr>`;
+  }).join('');
 }
 function renderHw(d) {
   const rounds = d.rounds || {};

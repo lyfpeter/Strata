@@ -72,7 +72,11 @@ bash "$SCRIPTS/record.sh" "$PROFILE" "$TAG"
 RC=$?
 
 # ⑤ 渲染 + 看板数据更新
-python3 "$SCRIPTS/render.py"
+RSI_JUDGE_URL="${RSI_JUDGE_URL:-}"   # NPU2 Qwen3-1.7B 裁判(rsi-judge-npu 容器宿主机 :8170)
+if [ -z "$RSI_JUDGE_URL" ] && curl -sS -m 2 http://172.17.0.1:8170/v1/models >/dev/null 2>&1; then
+  RSI_JUDGE_URL="http://172.17.0.1:8170"
+fi
+RSI_JUDGE_URL="$RSI_JUDGE_URL" python3 "$SCRIPTS/render.py"
 if [ $RC -eq 0 ]; then
   json_state "ok" "采集完成 tag=${TAG}"
 else

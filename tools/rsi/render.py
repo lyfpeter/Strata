@@ -9,6 +9,45 @@ RSI_DIR = "/tmp/rsi"
 PUB_DIR = os.path.join(RSI_DIR, "public")
 EVENTS = os.path.join(RSI_DIR, "events.jsonl")
 DATA = os.path.join(PUB_DIR, "rsi-data.json")
+JUDGE_URL = os.environ.get("RSI_JUDGE_URL", "")   # 如 http://127.0.0.1:8170 （NPU2 Qwen3-1.7B）
+ANCHOR_PROMPTS = {
+    1: "帮我设计一个基于HTML5 Canvas的交互式\"日食月食模拟器\"（中文设计类）",
+    2: "Count from 1 to 20, then explain prime numbers（英文计数+定义）",
+    3: "鸡兔同笼：35头94脚，求鸡兔各几只（中文数学推理）",
+}
+
+def judge_drift(anchor, text_a, text_b):
+    """调 NPU 裁判模型判两段锚点输出是否语义等价; 失败返回 None（不阻塞主流程）"""
+    if not JUDGE_URL:
+        return None
+    import urllib.request
+    body = json.dumps({
+        "model": "qwen3-judge",
+        "messages": [
+            {"role": "system", "content": "你是语义等价裁判。输出严格 JSON，不要思考过程。"},
+            {"role": "user", "content":
+                f"同一个 prompt（{ANCHOR_PROMPTS.get(anchor, anchor)}）下模型的两次 greedy 输出。"
+                f"判断语义是否等价（同样的内容/结论/结构=equivalent；实质差异=different；无法判断=unclear）。"
+                f"只输出 {{\"verdict\": \"equivalent|different|unclear\", \"confidence\": 0.0-1.0, \"reason\": \"一句话\"}}\n\n"
+                f"输出A（前轮）:\n{text_a[:1500]}\n\n输出B（本轮）:\n{text_b[:1500]}"}],
+        "max_tokens": 150, "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }).encode()
+    try:
+        req = urllib.request.Request(JUDGE_URL + "/v1/chat/completions", body,
+                                     {"Content-Type": "application/json"})
+        t0 = time.time()
+        d = json.load(urllib.request.urlopen(req, timeout=60))
+        c = d["choices"][0]["message"]["content"].strip()
+        # 容错: 提取第一个 JSON 体
+        if "{" in c:
+            c = c[c.index("{"): c.rindex("}") + 1]
+            j = json.loads(c)
+            return {"verdict": j.get("verdict"), "confidence": j.get("confidence"),
+                    "reason": (j.get("reason") or "")[:100], "latency_s": round(time.time() - t0, 1)}
+    except Exception as e:
+        return {"verdict": "error", "confidence": 0, "reason": str(e)[:100], "latency_s": None}
+    return None
 
 def event_key(stamp, tag, anchor):
     return f"{stamp}-{tag}#a{anchor}"
@@ -73,6 +112,7 @@ def parse_round(d):
             c = r["choices"][0]["message"]["content"]
             if not c or not u.get("completion_tokens"):
                 continue   # 空输出（截断/挂掉）: 同样跳过
+            out_text = c
             out.append({
                 "key": event_key(stamp, tag, n),
                 "ts": time.strftime("%Y-%m-%d %H:%M", time.strptime(stamp, "%Y%m%d-%H%M%S")),
@@ -85,24 +125,36 @@ def parse_round(d):
                 "md5_8": hashlib.md5(c.encode()).hexdigest()[:8],
                 "draft_accepted": t.get("draft_n_accepted"),
                 "draft_n": t.get("draft_n"),
+                "text": out_text,   # 裁判比对用; jsonl 落盘、不出看板
             })
         except Exception:
             continue
     return out, meta
 
 def drift_verdicts(events):
-    """按 (anchor) 分组, 时间序; 与前一轮比 md5 → drift: same/drift/first"""
+    """按 (anchor) 分组, 时间序; 与前一轮比 md5 → drift: same/drift/first
+    配置 tag 不同的轮次不互比（隔离配置臂 vs 默认配置臂）。md5 漂移时若 NPU 裁判可用,
+    追加语义裁决 judge 字段（不同配置臂的漂移本来就是预期, 判 unclear 由人裁决）。"""
     by_anchor = {}
     for e in events:
         by_anchor.setdefault(e["anchor"], []).append(e)
+    judged = 0
     for k, evs in by_anchor.items():
         evs.sort(key=lambda e: e["stamp"])
         prev = None
         for e in evs:
             if prev is None:
                 e["drift"] = "first"
+            elif prev["tag"] != e["tag"]:
+                e["drift"] = "config-arm"   # 不同配置臂: 不按漂移解读
             else:
-                e["drift"] = "same" if e["md5_8"] == prev["md5_8"] else "drift"
+                same = e["md5_8"] == prev["md5_8"]
+                e["drift"] = "same" if same else "drift"
+                if not same and judged < 3:   # 每轮最多裁 3 起, 控 NPU 负载
+                    j = judge_drift(e["anchor"], prev["text"], e["text"])
+                    if j:
+                        e["judge"] = j
+                        judged += 1
             prev = e
     return events
 
@@ -136,11 +188,13 @@ def main():
             for e in new_events:
                 f.write(json.dumps(e, ensure_ascii=False) + "\n")
     all_events = drift_verdicts(all_events)
+    pub_events = [{k: v for k, v in e.items() if k != "text"}
+                  for e in sorted(all_events, key=lambda e: (e["stamp"], e["anchor"]))]
     data = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "engine_note": "8196 Xing4.1 e5 (dsv41)",
         "rounds": metas,
-        "events": sorted(all_events, key=lambda e: (e["stamp"], e["anchor"])),
+        "events": pub_events,
         "new_count": len(new_events),
     }
     with open(DATA, "w") as f:
