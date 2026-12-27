@@ -315,6 +315,9 @@ struct GlobalExpertCache {
     int pin_per_layer = 0;
     bool pin_global = false;                ///< pick the pinned set by global frequency instead of per-layer quotas
     int pin_budget = 0;                     ///< global mode: total keys to pin (pool size minus the dynamic reserve)
+    int32_t* slot_of_dev = nullptr;         ///< device mirror of slot_of: decode maps the router's ids on the GPU
+    uint64_t slot_epoch = 0;                ///< advanced whenever slot_of changes (the mirror has to follow)
+    uint64_t slot_of_dev_epoch = 0;         ///< slot_epoch the device mirror was last refreshed from
     std::uint64_t profile_at = 0;           ///< lookups at the last (re)profile
     std::uint64_t profile_interval = 4096;  ///< lookups between in-request profile refreshes
     bool profile = false;
@@ -471,6 +474,35 @@ bool stage_for_cache(LayerExpertCache& c, MoeGpuWeights& w, ExpertStageCtx& ctx,
     w.expert_down = c.arena + c.layout.down_at;
     w.expert_type = c.layout.type;
     ctx.cache = &c;
+    return true;
+}
+
+/// Device-side id->slot mapping for a decode step: when every expert of `layer_ordinal` is pinned and resident in
+/// the global pool, the router's ids can be turned into pool slots on the GPU, so standard_moe needs no host
+/// readback and the FFN half stays capturable as a CUDA graph.
+bool global_slot_lut_ready(const GlobalExpertCache& gc, int layer_ordinal) {
+    if (gc.slot_of_dev == nullptr || layer_ordinal < 0 || layer_ordinal >= gc.routed_layers) return false;
+    const std::size_t base = (std::size_t) layer_ordinal * gc.n_expert;
+    for (int e = 0; e < gc.n_expert; ++e) {
+        if (gc.pinned[base + (std::size_t) e] == 0 || gc.slot_of[base + (std::size_t) e] < 0) return false;
+    }
+    return true;
+}
+
+bool refresh_global_slot_lut(GlobalExpertCache& gc, void* stream, std::string& err) {
+    if (gc.slot_of_dev == nullptr) {
+        err = "xing4 staged experts: the device slot table is not allocated";
+        return false;
+    }
+    if (gc.slot_epoch == gc.slot_of_dev_epoch) return true;
+    const std::size_t bytes = gc.slot_of.size() * sizeof(int32_t);
+    if (cudaMemcpyAsync(gc.slot_of_dev, gc.slot_of.data(), bytes, cudaMemcpyHostToDevice,
+                        static_cast<cudaStream_t>(stream)) != cudaSuccess) {
+        err = std::string("xing4 staged experts: cannot upload the device slot table: ") +
+              cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    gc.slot_of_dev_epoch = gc.slot_epoch;
     return true;
 }
 
@@ -809,8 +841,10 @@ bool stage_global_one(GlobalExpertCache& gc, const ExpertLayout& l, int layer, c
             slot = victim;
             const int old_layer = gc.owner_layer[(std::size_t) slot];
             const int old_expert = gc.owner_expert[(std::size_t) slot];
-            if (old_layer >= 0 && old_expert >= 0)
+            if (old_layer >= 0 && old_expert >= 0) {
                 gc.slot_of[(std::size_t) (old_layer * gc.n_expert + old_expert)] = -1;
+                ++gc.slot_epoch;
+            }
         }
         const std::size_t src_gate = source_gate_bytes(l);
         const std::size_t src_up = source_up_bytes(l);
@@ -835,6 +869,7 @@ bool stage_global_one(GlobalExpertCache& gc, const ExpertLayout& l, int layer, c
         gc.owner_layer[(std::size_t) slot] = layer;
         gc.owner_expert[(std::size_t) slot] = id;
         gc.slot_of[(std::size_t) key] = slot;
+        ++gc.slot_epoch;
         ++gc.misses;
     } else {
         ++gc.hits;
@@ -999,8 +1034,10 @@ void release_global_staging(GlobalExpertCache& gc, int n_expert, int windows = 1
     for (int k = 0; k < n; ++k) {
         const int layer = gc.owner_layer[(std::size_t) k];
         const int expert = gc.owner_expert[(std::size_t) k];
-        if (layer >= 0 && expert >= 0 && layer < gc.routed_layers && expert < gc.n_expert)
+        if (layer >= 0 && expert >= 0 && layer < gc.routed_layers && expert < gc.n_expert) {
             gc.slot_of[(std::size_t) layer * gc.n_expert + expert] = -1;
+            ++gc.slot_epoch;
+        }
         gc.owner_layer[(std::size_t) k] = -1;
         gc.owner_expert[(std::size_t) k] = -1;
         gc.last_use[(std::size_t) k] = 0;
@@ -1202,6 +1239,7 @@ struct Model::Impl {
         for (LayerExpertCache& c : expert_cache)
             if (c.arena != nullptr) cudaFree(c.arena);
         if (global_expert_cache.arena != nullptr) cudaFree(global_expert_cache.arena);
+        if (global_expert_cache.slot_of_dev != nullptr) cudaFree(global_expert_cache.slot_of_dev);
         if (expert_full_arena != nullptr && expert_full_arena != global_expert_cache.arena)
             cudaFree(expert_full_arena);
         if (overlap_host_ids != nullptr) cudaFreeHost(overlap_host_ids);
@@ -1254,6 +1292,14 @@ bool Model::Impl::alloc_global_cache(int slots, std::string& err) {
     gc.routed_layers = routed_layers;
     gc.n_expert = g.n_experts;
     gc.slot_of.assign((std::size_t) routed_layers * g.n_experts, -1);
+    if (gc.slot_of_dev != nullptr) cudaFree(gc.slot_of_dev);
+    gc.slot_of_dev = nullptr;
+    gc.slot_of_dev_epoch = 0;
+    if (cudaMalloc(reinterpret_cast<void**>(&gc.slot_of_dev),
+                   gc.slot_of.size() * sizeof(int32_t)) != cudaSuccess) {
+        gc.slot_of_dev = nullptr;    // the device mapping is an optimisation only; the host path stays usable
+        (void) cudaGetLastError();
+    }
     gc.owner_layer.assign((std::size_t) total_slots, -1);
     gc.owner_expert.assign((std::size_t) total_slots, -1);
     gc.last_use.assign((std::size_t) total_slots, 0);
@@ -1962,8 +2008,23 @@ bool Model::Impl::forward(const std::vector<int32_t>& tokens, std::vector<float>
                     if (!stage_for_global(global_expert_cache, expert_cache[(std::size_t) il].layout,
                                           il - g.dense_blocks, w.moe, expert_ctx, err))
                         return false;
-                    expert_stage.fn = copy_routed_experts_global;
-                    expert_stage.ctx = &expert_ctx;
+                    static bool lut_said = false;    // one line, the first time the device mapping is used
+                    std::string lut_err;
+                    if (nt == 1 && global_slot_lut_ready(global_expert_cache, il - g.dense_blocks) &&
+                        refresh_global_slot_lut(global_expert_cache, stream, lut_err)) {
+                        // Every expert of this layer is pinned, so the router's ids can be mapped to pool slots
+                        // on the device: no host readback, and the FFN half stays capturable as a graph.
+                        if (!lut_said) {
+                            std::fprintf(stderr, "xing4_0: decode maps the router's ids to pool slots on the "
+                                                 "device (every expert of the layer is pinned)\n");
+                            lut_said = true;
+                        }
+                        expert_stage.slot_lut = global_expert_cache.slot_of_dev +
+                                                (std::size_t) (il - g.dense_blocks) * global_expert_cache.n_expert;
+                    } else {
+                        expert_stage.fn = copy_routed_experts_global;
+                        expert_stage.ctx = &expert_ctx;
+                    }
                 } else if (cache_fits) {
                     if (!stage_for_cache(expert_cache[(std::size_t) il], w.moe, expert_ctx, err)) return false;
                     expert_ctx.layer_ordinal = il - g.dense_blocks;
