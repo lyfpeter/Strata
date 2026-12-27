@@ -183,7 +183,8 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(gate.Unreadable):
             gate.appimage_squashfs_offset(self.tmp / "notelf")
 
-    @unittest.skipUnless(shutil.which("mksquashfs") and shutil.which("unsquashfs"), "squashfs-tools not installed")
+    @unittest.skipUnless(shutil.which("mksquashfs") and shutil.which("unsquashfs"),
+                         "squashfs-tools not installed (install squashfs-tools: apt-get install squashfs-tools / dnf install squashfs-tools / pacman -S squashfs-tools)")
     def test_an_appimage_is_read_through_unsquashfs(self):
         root = self.tmp / "AppDir"
         write_tree(root / "usr" / "lib" / "Strata" / "harness", bundle("linux"))

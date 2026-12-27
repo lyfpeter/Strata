@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,6 +37,8 @@ class MsvcEnvTests(unittest.TestCase):
         self.assertIs(env, base)
         run_mock.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "win32",
+                         "Windows-only: vcvars64.bat discovery builds Windows paths, and MSVC/Visual Studio exist only on Windows")
     def test_cl_without_sdk_tools_invokes_vcvars_and_normalizes_keys(self):
         base = {"PATH": r"C:\vc\bin"}
         bat = r"C:\VS\VC\Auxiliary\Build\vcvars64.bat"

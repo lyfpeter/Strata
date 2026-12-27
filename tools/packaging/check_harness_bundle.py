@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -147,10 +148,16 @@ class Source:
         offset = appimage_squashfs_offset(self.target)
 
         def read(rel):
-            r = subprocess.run([tool, "-o", str(offset), "-cat", str(self.target), self.root + rel], capture_output=True)
-            if r.returncode != 0 or not r.stdout:
-                raise Unreadable(f"{rel} not in the AppImage ({r.stderr.decode(errors='replace').strip()[:120]})")
-            return r.stdout
+            # Extract the one file instead of `-cat`: -cat only exists in newer squashfs-tools (4.5+), while this
+            # gate runs on the same Linux build hosts that ship 4.4. Extraction works on both.
+            with tempfile.TemporaryDirectory(prefix="strata-appimage-") as out:
+                dest = Path(out) / "root"     # unsquashfs refuses a -d folder that already exists
+                r = subprocess.run([tool, "-o", str(offset), "-d", str(dest), "-n", str(self.target), self.root + rel],
+                                   capture_output=True)
+                path = dest / self.root / rel
+                if r.returncode != 0 or not path.is_file():
+                    raise Unreadable(f"{rel} not in the AppImage ({r.stderr.decode(errors='replace').strip()[:120]})")
+                return path.read_bytes()
         for p in PREFIXES[1:]:
             self.root = p
             try:

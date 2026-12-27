@@ -32,6 +32,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "models.lock.json"
+# The Hy4.1 data file clears the legacy Hy4.0 .strata download sources the product no longer offers
+# (terminal/data/hy4-sources.json), but the grid still tests the legacy SQ-64 .strata cell, whose files remain
+# in the old repository linked from docs/MODELS.md.
+LEGACY_HY4_STRATA_BASE = "https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main"
 
 
 # ---------------------------------------------------------------------------------------------------------------- pin
@@ -80,7 +84,11 @@ def make_pins(repo_root: Path) -> dict:
     out["ink/mmproj-BF16"] = {"folder": "Inkling-2-Mini-mmproj-BF16", "files": [
         {"name": ink.MMPROJ_BF16_FILE, "bytes": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][0], "sha256": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][1],
          "url": "%s/%s" % (ink.hf_base(ink.UNSLOTH_REPO, ink.UNSLOTH_OLD_COMMIT), ink.MMPROJ_BF16_FILE)}]}
-    hsrc = json.loads((repo_root / "terminal" / "data" / "hy4-sources.json").read_text(encoding="utf-8"))["sources"][0]["base"]
+    hdata = json.loads((repo_root / "terminal" / "data" / "hy4-sources.json").read_text(encoding="utf-8"))
+    hsources = [s for s in (hdata.get("sources") or []) if isinstance(s, dict) and s.get("base")]
+    hsrc = hsources[0]["base"] if hsources else (LEGACY_HY4_STRATA_BASE if hdata.get("legacy_strata") else "")
+    if not hsrc:
+        raise SystemExit("terminal/data/hy4-sources.json has no Hy4 .strata download source (sources is empty and legacy_strata is not set)")
     for name in ("SQ-64",):
         fn = hy4.build_file(name)
         files = [fn, hy4.ENGRAM_FILE]
