@@ -43,6 +43,16 @@ td.log
 /terminal/run-*.sh
 /run-*.sh
 /terminal/strata-*.json
+
+# ModelScope upload package: only the model card, its folder note and the checksum are tracked.
+# The 16.7 GB GGUF, tokenizer files and configuration.json are published, not committed.
+ms-upload-iq4xs/*
+!ms-upload-iq4xs/README.md
+!ms-upload-iq4xs/PUBLISHING.md
+!ms-upload-iq4xs/xing4_0-29b-iq4_xs.gguf.sha256
+
+# Local deployment scratch (test scripts, request samples, benchmark logs).
+.staging/
 /strata-*.json
 /terminal/strata-*.log
 /strata-*.log
