@@ -497,7 +497,8 @@ class TheUpdateStep(Fixture):
         with mock.patch.object(updater, "require_acquisition"), mock.patch.object(updater, "open_feed", return_value=feed), mock.patch.object(updater, "_model_check"), \
                 mock.patch.object(updater, "qwen_engine_wanted", return_value=True), mock.patch.object(updater, "update_engine", side_effect=lambda *a: order.append("engine") or {"component": "engine", "status": "updated"}), \
                 mock.patch.object(updater, "_shape_steps", return_value=[("shape", lambda: order.append("shape") or {"component": "shape", "status": "updated"})]), \
-                mock.patch.object(updater, "_move_steps", return_value=moves), mock.patch.object(updater, "update_control", side_effect=lambda *a: order.append("control") or {"component": "control", "status": "current"}), \
+                mock.patch.object(updater, "_move_steps", return_value=moves), mock.patch.object(updater, "_epoch_refresh_steps", return_value=[]), \
+                mock.patch.object(updater, "update_control", side_effect=lambda *a: order.append("control") or {"component": "control", "status": "current"}), \
                 mock.patch.object(updater, "State") as state, mock.patch.object(updater, "sweep_stale_partials"):
             state.return_value.data = {}
             out = updater.run_update(ctx)

@@ -600,7 +600,8 @@ class Flags(unittest.TestCase):
                 os.chdir(previous)
 
     def test_bad_values_are_refused_in_plain_words(self):
-        for argv in (("--effort", "medium"), ("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
+        # `medium` is a Glimmer level on the shared --effort parser; `lots` is nobody's level.
+        for argv in (("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
             with self.assertRaises(SystemExit):
                 with mock.patch("sys.stderr"):
                     self.parse(*argv)

@@ -37,6 +37,20 @@ class UpdaterCase(unittest.TestCase):
         self.state_base = self.root / "state"
         self.release = self.root / "release"
         self.release.mkdir()
+        # The engine test start runs in a child process, so the in-process mocks below do not reach it. The global
+        # conftest `nvidia-smi` hides the owner's card but the driver version still falls back to
+        # /proc/driver/nvidia/version; on a box whose driver is older than the stand-in package requires, the child
+        # rejects the package and every update test fails. Give the child the same stand-in the tests mock: a card
+        # with sm_86 and driver 610.47 (and nothing else, so cuda_cards_present stays empty as before).
+        self.smi_bin = None
+        if os.name != "nt":
+            self.smi_bin = self.root / "bin"
+            self.smi_bin.mkdir()
+            smi = self.smi_bin / "nvidia-smi"
+            smi.write_text("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in "
+                           "--query-gpu=compute_cap) echo 8.6; exit 0;; "
+                           "--query-gpu=driver_version) echo 610.47; exit 0;; esac; done\nexit 1\n")
+            smi.chmod(0o755)
         for name in ("STRATA_NO_ACQUIRE", "STRATA_API_KEY", "STRATA_REQUIRE_SIGNED_COMPONENTS", "STRATA_UPDATE_TRUSTED_KEYS"):
             patch = mock.patch.dict(os.environ)
             patch.start()
@@ -45,7 +59,11 @@ class UpdaterCase(unittest.TestCase):
         env = mock.patch.dict(os.environ, {
             "STRATA_PROFILE_DIR": str(self.root / "profiles"), "STRATA_RUNTIME_DIR": str(self.root / "runtime"),
             "STRATA_COMPONENTS_DIR": str(self.components), "STRATA_ENGINE_BACKEND": self.family["backend"],
-            "FAKE_ENGINE_MARK": str(self.root / "ran.txt")})
+            # an empty explicit install keeps discovery from reading the owner's untracked strata-* configs in the
+            # checkout; a test that needs model discovery names its folders itself
+            "STRATA_INSTALL_DIR": str(self.root / "install"),
+            "FAKE_ENGINE_MARK": str(self.root / "ran.txt"),
+            **({"PATH": str(self.smi_bin) + os.pathsep + os.environ.get("PATH", "")} if self.smi_bin else {})})
         env.start()
         self.addCleanup(env.stop)
         for target, value in ((ec, "cuda_archs_present"), (ec, "nvidia_driver_version")):

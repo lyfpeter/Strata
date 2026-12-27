@@ -170,7 +170,8 @@ class Synthetic(unittest.TestCase):
             self.assertEqual(E.main(["x"]), 2)
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"), "needs Linux and gcc")
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"),
+                     "needs Linux and gcc (install a C compiler: apt-get install gcc / dnf install gcc)")
 class RealStaticPie(unittest.TestCase):
     """A real static PIE from gcc: it runs; with its .dynamic filled the way the reports found it, it does not start, and the scan says why."""
 
@@ -193,6 +194,9 @@ class RealStaticPie(unittest.TestCase):
     def setUp(self):
         if not self.ok:
             self.skipTest("this gcc cannot build a static PIE")
+        data = self.good.read_bytes()
+        if E.static_pie_kind(data, E.read_elf(data)) != "static-pie":
+            self.skipTest("needs gcc whose -static-pie output is a static PIE with a static libc (install gcc and libc6-dev / glibc-static); this gcc's output is not")
 
     def test_the_real_program_runs_and_passes(self):
         out = subprocess.run([str(self.good)], capture_output=True, text=True)
@@ -243,6 +247,9 @@ class RealStaticPie(unittest.TestCase):
         built = subprocess.run(["gcc", "-O2", "-static-pie", str(src), "-o", str(rg)], capture_output=True)
         if built.returncode != 0:
             self.skipTest("this gcc cannot build a static PIE")
+        data = rg.read_bytes()
+        if E.static_pie_kind(data, E.read_elf(data)) != "static-pie":
+            self.skipTest("needs gcc whose -static-pie output is a static PIE with a static libc (install gcc and libc6-dev / glibc-static); this gcc's output is not")
         snippet = 'source <(sed -n "/^elf_and_rg_check()/,/^}/p" "$SCRIPT"); elf_and_rg_check'
         env = dict(os.environ, SCRIPT=str(script), LIB=str(lib), HERE=str(script.parent))
         ok = subprocess.run(["bash", "-c", snippet], env=env, capture_output=True, text=True)

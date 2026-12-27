@@ -197,9 +197,8 @@ class OnAMac(unittest.TestCase):
         self.assertIn("def mac_ling32_setup(a)", text)
         self.assertIn("return install_ling32_air(a, a.family or ling32_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)", text)
         at = text.index("if sys.platform == \"darwin\":\n        if a.family in HY4_FAMILIES")
-        block = text[at:at + 900]
-        self.assertLess(block.index("return mac_ling32_setup(a)"), block.index("return mac_control_setup(a)"), "Ling goes before the Qwen-only Control path")
-        self.assertIn("and not _ling_ask:", text, "`strata setup` on a Mac does not send Ling to metal/setup_mac.py")
+        self.assertLess(text.index("return mac_ling32_setup(a)", at), text.index("return mac_control_setup(a)", at), "Ling goes before the Qwen-only Control path")
+        self.assertIn("and not _ling_ask and", text, "`strata setup` on a Mac does not send Ling to metal/setup_mac.py")
 
 
 class ContextOfTheInstalledModel(unittest.TestCase):
@@ -287,7 +286,7 @@ class InstallArguments(unittest.TestCase):
             self.assertEqual(schema["mtp"]["enum"], ["on", "off"])
         text = (ROOT / "tools" / "strata_mcp.py").read_text(encoding="utf-8")
         self.assertIn('if tier in ("A", "B", "C") and md.get("ling32"):', text)
-        self.assertIn('if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):', text)
+        self.assertIn('if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("xing4"):', text)
 
 
 if __name__ == "__main__":

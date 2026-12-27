@@ -411,7 +411,10 @@ class TerminalAndApp(Base):
         s._hardware = lambda: {"os": "TestOS 1", "ram_gb": ram, "cpu": {"name": "Fake CPU", "cores": 12, "avx2": True, "avx512": False},
                                "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070", "vram_gb": 11.9, "arch": "120", "vendor": "nvidia",
                                          "problem": None, "usable": True}]}
-        return s, s.model_table({"ram_gb": ram, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True}]})
+        # Hy4 hides now that the legacy Hy4.0 .strata sources are cleared (data/hy4-sources.json); pin it hidden so the
+        # expected table does not depend on this host's GPU backend.
+        with mock.patch.object(s, "hy4_visible", return_value=False), mock.patch.object(s, "hy4_gguf_visible", return_value=False):
+            return s, s.model_table({"ram_gb": ram, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True}]})
 
     @contextlib.contextmanager
     def ling32_released(self, released):
@@ -431,14 +434,14 @@ class TerminalAndApp(Base):
         with self.ling32_released(True):
             s, rows = self.table()
         ref = fresh_setup("setup_reference")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.LING32_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES])      # 0.2.26: Qwen4-35B-A3B is released too, last
+        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.INKLING_FAMILIES, *ref.LING32_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES, *ref.GLIMMER_FAMILIES, *ref.DSV41_FAMILIES])      # 0.2.26: Qwen4-35B-A3B is released too; 0.2.44 adds Glimmer and DeepSeek last
         self.assertTrue(all("available" not in r for r in rows))
 
     def test_without_a_list_and_with_ling_unreleased_the_table_is_without_it(self):
         with self.ling32_released(False):
             s, rows = self.table()
         ref = fresh_setup("setup_reference_unreleased")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES])      # Ling unreleased, Qwen4 released (0.2.26): Qwen4 is in the table
+        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.INKLING_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES, *ref.GLIMMER_FAMILIES, *ref.DSV41_FAMILIES])      # Ling unreleased, Qwen4 released (0.2.26); 0.2.44 adds Glimmer and DeepSeek last
         self.assertTrue(all("available" not in r for r in rows))
 
     def test_a_cached_list_adds_its_sizes_after_the_built_in_ones_and_hides_what_cannot_run(self):

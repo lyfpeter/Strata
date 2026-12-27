@@ -30,6 +30,12 @@ def git(cwd: Path, *args) -> str:
     return subprocess.run([GIT, "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
 
 
+def init_on_main(cwd: Path) -> None:
+    """`git init` on the main branch without `init -b` (git 2.28+): older git accepts the symbolic-ref form too."""
+    git(cwd, "init", "-q")
+    git(cwd, "symbolic-ref", "HEAD", "refs/heads/main")
+
+
 @unittest.skipUnless(GIT, "git is not installed")
 class UpdatePull(unittest.TestCase):
     def setUp(self):
@@ -37,7 +43,7 @@ class UpdatePull(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.origin = self.tmp / "origin"
         self.origin.mkdir()
-        git(self.origin, "init", "-q", "-b", "main")
+        init_on_main(self.origin)
         (self.origin / "setup.py").write_text("# v1\n", encoding="utf-8")
         (self.origin / "CMakeLists.txt").write_text("project(strata VERSION 0.1.0)\n", encoding="utf-8")
         git(self.origin, "add", "-A")
@@ -161,7 +167,7 @@ class UpdatePull(unittest.TestCase):
         """The case the function is for (#1276) is unchanged: origin/main exists and shares no commit with HEAD."""
         orphan = self.tmp / "orphan"
         orphan.mkdir()
-        git(orphan, "init", "-q", "-b", "main")
+        init_on_main(orphan)
         (orphan / "setup.py").write_text("# unrelated\n", encoding="utf-8")
         git(orphan, "add", "-A")
         git(orphan, "commit", "-q", "-m", "unrelated")

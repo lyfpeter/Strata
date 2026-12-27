@@ -257,7 +257,9 @@ class Offered(unittest.TestCase):
             s = M.Strata(Path(d), HERE.parent)
             t = M.Tools(s)
             hw = {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RTX 5070", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}]}
-            with mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=500.0):
+            # The legacy .strata sources are cleared, so Hy4 is listed only when a source is set or its files are here; this test is
+            # about the install flags, so pin the family visible.
+            with mock.patch.object(s, "hy4_visible", return_value=True), mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=500.0):
                 _plan, args = t.install_plan("hy4-flash", "SQ-64", 131072, "yes", None, None, None, None, None, None, None, drafter="mtp", mtp="on")
             self.assertNotIn("--drafter", args)
             self.assertNotIn("--mtp", args)

@@ -49,8 +49,8 @@ class TheTerminalMenu(unittest.TestCase):
     def test_the_v100_screenshot(self):
         rows = self.rows(HW_V100_31)
         for (family, model), r in rows.items():
-            if family in ("hy4-flash", "nemochonk"):          # NemoChonk too: its own placement rule (nemochonk_fit.py): Ultra on a 32 GB card is "may run slower"
-                # Hy4-Flash uses its own rank-cut placement rule (strata_control/hy4_fit.py, pinned by test_hy4_fit.py), which reserves OS/Engram/KV room.
+            if family in ("hy4-flash", "nemochonk", "glimmer"):  # own placement rules reserve OS/Engram/KV/vision room: Hy4, NemoChonk, Glimmer
+                # Hy4-Flash uses its own rank-cut placement rule (strata_control/hy4_fit.py, pinned by test_hy4_fit.py); Glimmer's BF16 is "may run slower" on the V100 screenshot.
                 self.assertIn((r.verdict, r.words), ((FITS, "fits"), (SLOWER, "may run slower")), (family, model))
                 continue
             want = FITS if r.fit_gb <= 63.0 else SLOWER

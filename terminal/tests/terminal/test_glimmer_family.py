@@ -104,7 +104,7 @@ def test_shape_engine_and_serve_adapters():
     assert glimmer_kind.is_glimmer({"arch": "muse-glimmer"})
     assert glimmer_kind.is_glimmer_exe("C:\\bin\\strata-glimmer.exe")
     assert glimmer_kind.is_glimmer_model_path("C:\\models\\glimmer\\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf")
-    assert glimmer_kind.is_glimmer_model_path("C:\\models\\glimmer\\2.5.gguf")
+    assert glimmer_kind.is_glimmer_model_path(os.path.join("models", "glimmer", "2.5.gguf"))
     assert glimmer_kind.is_glimmer_model_path("/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
 
 

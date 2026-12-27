@@ -185,6 +185,7 @@ STRATA_PROGRAMS = {
     "strata_control/native_helpers.py": 1,  # an opted-in native helper (strata-<name>, no ggml; inherits)
     "strata_control/local_engine.py": 1,  # the added build's --version check (#5114, quiet_crash_env)
     "strata_control/updater.py": 4,       # --version probes and the AMD test start's strata-device probe (inherit)
+    "strata_control/engine_update.py": 1,  # after a Control handover, re-runs the new Control's `strata.py update` (inherits the entry point's quiet env through handover._child_env)
     "strata_cli/bench_standard.py": 2,    # `strata.py serve` (inherits: cli.main sets it) + taskkill
     "strata_cli/topo_cmd.py": 1,          # `strata topo`: the engine package's strata-topo probe (quiet_crash_env on its environment)
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
@@ -193,14 +194,14 @@ STRATA_PROGRAMS = {
     "strata_cli/drafting_cmd.py": 1,      # setup.py --refresh-draft-layer (main sets the quiet env)
     "strata_cli/tier_update_cmd.py": 1,   # setup.py --update-tier (main sets the quiet env)
     "strata_cli/route_move_cmd.py": 1,    # setup.py --move-to-main (main sets the quiet env, like --update-tier)
-    "setup.py": 21,                      # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
-                                          # re-run of the pulled setup.py (it inherits main's environment, Q6); vm_stat on macOS (free RAM for the
-                                          # Inkling planner, #6662: read-only, nothing of ours)
+    "setup.py": 22,                      # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
+                                          # re-run of the pulled setup.py (it inherits main's environment, Q6); the run-config refresh's own re-run
+                                          # (acquisition.ENV, quiet env inherited from main); vm_stat on macOS (free RAM for the Inkling planner, #6662)
 }
 OTHER_PROGRAMS = {
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
-    "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)
+    "serve/telemetry.py": 4,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884), a python -c HIP device-name probe (read-only, nothing of ours)
     "strata_control/doctor.py": 1,
     "strata_control/engine_component.py": 4,   # nvidia-smi, powershell, lspci-style probes
     "strata_control/gpu_roles.py": 1,          # python -c

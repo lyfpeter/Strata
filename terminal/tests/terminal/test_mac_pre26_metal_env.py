@@ -198,6 +198,9 @@ class EngineReading(unittest.TestCase):
     def test_those_libraries_and_the_probe_are_compiled_at_the_known_sites_only(self):
         sites = {}
         for p in list((self.metal / "src").rglob("*.cpp")) + list((self.metal / "src").rglob("*.inc")) + list((self.metal / "src").rglob("*.mm")):
+            rel = p.relative_to(self.metal).as_posix()
+            if rel.startswith("src/dsv41/"):
+                continue                                    # its own engine: server.pre26_metal_defaults leaves DSV4.1 alone
             txt = p.read_text(encoding="utf-8", errors="replace")
             for pat in (r"lib_prompt\(", r"lib_prompt_qsa\(", r"lib_coop_probe\(", r"lib_q4m_mm\(", r"mm_bench\.metal", r"dense_mm\.metal|moe_mm\.metal|qsa_prompt\.metal|q4m_mm\.metal"):
                 for m in re.finditer(pat, txt):
@@ -206,7 +209,7 @@ class EngineReading(unittest.TestCase):
                     text = txt.splitlines()[line]
                     if m.start() - (txt.rfind("\n", 0, m.start()) + 1) > text.find("//") >= 0 or text.lstrip().startswith("//"):
                         continue
-                    sites.setdefault(p.relative_to(self.metal).as_posix(), []).append(pat)
+                    sites.setdefault(rel, []).append(pat)
         self.assertEqual(sorted(sites), ["src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)
 
     def test_each_site_is_behind_its_guard(self):

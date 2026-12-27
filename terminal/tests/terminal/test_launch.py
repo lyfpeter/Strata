@@ -148,12 +148,19 @@ class CatalogRules(unittest.TestCase):
             rows = {r.model: r for r in cat.rows()}
             from strata_control import qwen4_family
             kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
-            self.assertEqual(set(rows) - kq, {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
-                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
-                                "SQ-64", "SQ-96", "SQ-128",
-                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated",
-                                "GSQ-RCO-Q4_K_S-abliterated", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
-                                "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
+            self.assertEqual(set(rows) - kq, {
+                                "BF16", "Balanced", "CHiPS-BF16", "CHiPS-Compact", "CHiPS-NVFP4",
+                                "CHiPS-Q8_0", "CHiPS-UD-IQ4_XS", "CHiPS-UD-Q4_K_XL", "CHiPS-UD-Q5_K_XL", "CHiPS-UD-Q6_K_XL",
+                                "CHiPS-Ultra", "Compact", "GSQ-RCO-CHiPS-IQ2_S", "GSQ-RCO-CHiPS-IQ2_XS", "GSQ-RCO-CHiPS-IQ3_S",
+                                "GSQ-RCO-CHiPS-IQ3_XXS", "GSQ-RCO-IQ1_M", "GSQ-RCO-IQ1_S", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XS",
+                                "GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-Q4_K_S-abliterated",
+                                "Gyro-M", "Gyro-S", "INT4-Q4_K", "IQ2_AH", "IQ2_CH",
+                                "IQ3_S", "IQ3_XXS", "NVFP4", "Q2_0", "Q4_K_M",
+                                "Q8_0", "SQ-10", "SQ-15", "SQ-20", "SQ-96",
+                                "UD-IQ1_M", "UD-IQ2_XS", "UD-IQ3_XXS", "UD-IQ4_XS", "UD-IQ4_XS-v31",
+                                "UD-Q2_0", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_M", "UD-Q4_K_XL",
+                                "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UkisAI-GSQ-RCO-IQ3_S", "UkisAI-GSQ-RCO-IQ3_XXS",
+                                "Ultra"})   # Qwen + Unsloth, Gyro, Hy4.1 (IQ2_CH/IQ2_AH/Q4_K_M), NemoChonk, Inkling, Ling, Qwen4, Glimmer and DeepSeek-V4.1 rows offered on a Mac
             self.assertLessEqual(kq, set(rows))
             self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
             self.assertEqual((rows["Q2_0"].verdict, rows["Q2_0"].words), ("slower", "may run slower"))

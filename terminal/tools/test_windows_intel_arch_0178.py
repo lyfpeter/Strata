@@ -92,11 +92,11 @@ class Qwen4RouteOnWindows(unittest.TestCase):
         for arch in intel_app.QWEN4_SYCL_WINDOWS_ARCHS:
             self.assertIn(arch, ("bmg-g31", "bmg-g21"), arch)         # the gate names the architectures the Windows q4_lite package is built for
 
-    def test_linux_routes_every_card_and_the_other_families_are_unchanged(self):
+    def test_linux_routes_every_card_and_the_other_families_follow_their_shipped_switches(self):
         self.assertTrue(intel_app.route_here("qwen4", "linux"))
         for kind in ("inkling", "qwen"):
             self.assertEqual(intel_app.route_here(kind, "win32", adapters=[adapter(0x56a0)]), intel_app.route_here(kind, "win32", adapters=[adapter(0xe223)]), kind)
-        self.assertFalse(intel_app.route_here("hy4", "win32", adapters=[adapter(0xe223)]))
+        self.assertTrue(intel_app.route_here("hy4", "win32", adapters=[adapter(0xe223)]))   # HY4_SYCL_WINDOWS_SHIPPED: the gated Windows Intel engine ships in 0.2.44
 
     def test_the_setup_says_what_0_2_29_said_on_another_card(self):
         import setup
