@@ -1,4 +1,4 @@
-"""xing4_quant.py: the Q6_K / Q4_K / IQ4_XS encoders, against ggml's reference bytes and the gguf-py decoders."""
+"""xing4_quant.py: the Q6_K / Q4_K / IQ4_XS / IQ2_XS encoders, against ggml's reference bytes and the gguf-py decoders."""
 
 import hashlib
 import unittest
@@ -42,6 +42,16 @@ class ReferenceBytes(unittest.TestCase):
         self.assertEqual(hashlib.sha256(Q.quantize_iq4_xs(_sample()).tobytes()).hexdigest(),
                          "45a17a2e207bbcf30831377a3a90c31c285c12165cc51b19e7680dc3756d6388")
 
+    def test_iq2_xs_is_byte_identical_to_the_ggml_reference(self):
+        # Produced by engine/third_party/strata-ggml/ggml/src/ggml-quants.c quantize_row_iq2_xs_impl on
+        # _sample() with unit importance weights (qw=1, no imatrix).  A different hash is a bug, not a
+        # reason to loosen the assertion.
+        q = Q.quantize_iq2_xs(_sample())
+        self.assertEqual(q.shape, (128, 74))
+        self.assertEqual(q.nbytes, 9472)
+        self.assertEqual(hashlib.sha256(q.tobytes()).hexdigest(),
+                         "8fef4c456e1248ed0921d1bcf9626d0db69a18c25f30dff1676467526dd9b54b")
+
     def test_zero_blocks_are_zero_bytes(self):
         z = np.zeros((4, 256), np.float32)
         self.assertEqual(int(np.count_nonzero(Q.quantize_q6_k(z))), 0)
@@ -52,6 +62,14 @@ class ReferenceBytes(unittest.TestCase):
         z = np.zeros((4, 256), np.float32)
         q = Q.quantize_iq4_xs(z)
         d = gguf.quants.dequantize(q, gguf.GGMLQuantizationType.IQ4_XS)
+        self.assertEqual(float(np.max(np.abs(d))), 0.0)
+
+    def test_zero_iq2_xs_blocks_are_zero_and_dequantize_to_zero(self):
+        gguf = _gguf()
+        z = np.zeros((4, 256), np.float32)
+        q = Q.quantize_iq2_xs(z)
+        self.assertEqual(int(np.count_nonzero(q)), 0)
+        d = gguf.quants.dequantize(q, gguf.GGMLQuantizationType.IQ2_XS)
         self.assertEqual(float(np.max(np.abs(d))), 0.0)
 
 
@@ -80,6 +98,14 @@ class RoundTrip(unittest.TestCase):
         self.assertLess(float(np.sqrt(np.mean((d - x) ** 2))), 0.09)
         self.assertLess(float(np.max(np.abs(d - x))), 0.4)
 
+    def test_iq2_xs_dequantizes_close(self):
+        gguf = _gguf()
+        x = np.random.default_rng(5).standard_normal((32, 256)).astype(np.float32)
+        q = Q.quantize_tensor(x, gguf.GGMLQuantizationType.IQ2_XS)
+        d = gguf.quants.dequantize(q.reshape(-1, 74), gguf.GGMLQuantizationType.IQ2_XS)
+        self.assertLess(float(np.sqrt(np.mean((d - x) ** 2))), 0.35)
+        self.assertLess(float(np.max(np.abs(d - x))), 2.0)
+
     def test_constant_blocks_survive(self):
         gguf = _gguf()
         x = np.ones((2, 256), np.float32)
@@ -89,6 +115,14 @@ class RoundTrip(unittest.TestCase):
             d = gguf.quants.dequantize(q.reshape(-1, size), qtype)
             self.assertLess(float(np.max(np.abs(d - x))), 0.01, qtype.name)
 
+    def test_iq2_xs_constant_blocks_survive(self):
+        gguf = _gguf()
+        for value in (1.0, -1.0):
+            x = np.full((2, 256), value, np.float32)
+            q = Q.quantize_tensor(x, gguf.GGMLQuantizationType.IQ2_XS)
+            d = gguf.quants.dequantize(q.reshape(-1, 74), gguf.GGMLQuantizationType.IQ2_XS)
+            self.assertLess(float(np.max(np.abs(d - x))), 0.1, value)
+
 
 class ShapeAndDispatch(unittest.TestCase):
     def test_tensor_shapes_follow_the_blocks(self):
@@ -97,6 +131,7 @@ class ShapeAndDispatch(unittest.TestCase):
         self.assertEqual(Q.quantize_tensor(x, gguf.GGMLQuantizationType.Q6_K).shape, (3, 5, 2 * 210))
         self.assertEqual(Q.quantize_tensor(x[..., :256], gguf.GGMLQuantizationType.Q4_K).shape, (3, 5, 144))
         self.assertEqual(Q.quantize_tensor(x[..., :256], gguf.GGMLQuantizationType.IQ4_XS).shape, (3, 5, 136))
+        self.assertEqual(Q.quantize_tensor(x, gguf.GGMLQuantizationType.IQ2_XS).shape, (3, 5, 2 * 74))
 
     def test_a_row_that_is_not_a_whole_number_of_blocks_is_refused(self):
         gguf = _gguf()
@@ -119,6 +154,14 @@ class ShapeAndDispatch(unittest.TestCase):
             for workers in (2, 4, 8):
                 self.assertEqual(Q.quantize_tensor(arr, qtype, workers=workers).tobytes(), serial.tobytes(),
                                  (qtype, workers))
+
+    def test_iq2_xs_serial_and_fork_are_byte_identical(self):
+        # 4096 blocks is the first row count where quantize_tensor's n // 2048 gives parts > 1.
+        gguf = _gguf()
+        arr = np.random.default_rng(31415).standard_normal((4096, 256)).astype(np.float32)
+        serial = Q.quantize_tensor(arr, gguf.GGMLQuantizationType.IQ2_XS, workers=1)
+        forked = Q.quantize_tensor(arr, gguf.GGMLQuantizationType.IQ2_XS, workers=2)
+        self.assertEqual(forked.tobytes(), serial.tobytes())
 
 if __name__ == "__main__":
     unittest.main()

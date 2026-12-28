@@ -3,14 +3,16 @@
 gguf-py ships the decoders for every type the engine reads, and encoders for Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/BF16/TQ1_0/
 TQ2_0, but not for the 256-element K-quants.  Q6_K is the official Xing4.0-29B-A4B size, so a conversion without
 it stops at `NotImplementedError`; Q4_K is the other size the converter offers.  IQ4_XS is the comparison size that
-matches the Qwen4 UD-IQ4_XS baseline.  All three functions here are line-for-line ports of ggml's reference encoders:
+matches the Qwen4 UD-IQ4_XS baseline.  All four functions here are line-for-line ports of ggml's reference encoders:
 
     quantize_row_q6_K_ref  -> make_qx_quants(16, 32, ..., rmse_type=1)
     quantize_row_q4_K_ref  -> make_qkx2_quants(32, 15, ..., rmin=-1, rdelta=0.1, nstep=20, use_mad=false)
     quantize_row_iq4_xs_ref -> quantize_row_iq4_nl_impl(..., ntry=7) with no importance weights
+    quantize_row_iq2_xs_impl -> unit importance weights (no imatrix): readable and reference-consistent,
+                                but not an official-imatrix IQ2_XS model
 
-in engine/third_party/strata-ggml/ggml/src/ggml-quants.c.  The block layouts (210 and 144 bytes) match
-gguf.quants.Q6_K / Q4_K / IQ4_XS, so a tensor encoded here dequantizes with the library and reads in the engine.
+in engine/third_party/strata-ggml/ggml/src/ggml-quants.c.  The block layouts (210, 144, 136 and 74 bytes) match
+gguf.quants.Q6_K / Q4_K / IQ4_XS / IQ2_XS, so a tensor encoded here dequantizes with the library and reads in the engine.
 
 `nearest_int` is the C helper's semantics: round to nearest, ties to even.  The C trick adds 1.5*2^23 and keeps the
 mantissa bits, so the processor's round-to-nearest-even decides a tie; numpy's rint does the same.
@@ -22,6 +24,8 @@ import os
 import sys
 
 import numpy as np
+
+from strata_quant_tables import IQ2XS_GRID
 
 QK_K = 256
 GROUP_MAX_EPS = np.float32(1e-15)
@@ -320,7 +324,229 @@ def quantize_iq4_xs(blocks: np.ndarray) -> np.ndarray:
                            scales_l, qs], axis=1)
 
 
-_ENCODERS = {"Q6_K": (quantize_q6_k, 210), "Q4_K": (quantize_q4_k, 144), "IQ4_XS": (quantize_iq4_xs, 136)}
+# IQ2_XS: 256 values / 74 bytes (block_iq2_xs).  The reference (quantize_row_iq2_xs_impl) requires a non-null
+# quant_weights; Xing4.1 has no imatrix, so the unit weight is used.  IQ2XS_GRID stores the grid as bytes 8/25/43;
+# the encoder searches the normalized grid 2*digit+1 (1/3/5) and writes the shared 9-bit grid index.
+
+_IQ2_XS_POW4 = np.array([1, 4, 16, 64, 256, 1024, 4096, 16384], dtype=np.int32)
+_IQ2_XS_BITS = np.array([1, 2, 4, 8, 16, 32, 64, 128], dtype=np.int32)
+_IQ2_XS_BIT_IDX = np.arange(8, dtype=np.int32)
+_IQ2_XS_TABLES: dict | None = None
+_IQ2_XS_CHUNK_BLOCKS = 512
+
+
+def _build_iq2_xs_tables() -> dict:
+    """Build the packed-code -> grid-index map and the two-distance neighbour lists from IQ2XS_GRID.
+
+    The map turns a packed code (eight 2-bit digits) into its grid row, or -1 when it is off the grid.  For every
+    off-grid code the neighbour list holds every grid point tied at the first or the second smallest unweighted
+    squared distance, sorted by (distance, grid index) -- exactly the reference fallback's candidate set.  The
+    lists are indexed by a base-3 encoding of the digits because only digits 0/1/2 can be produced."""
+    raw = np.frombuffer(IQ2XS_GRID, dtype=np.uint8).reshape(512, 8)
+    digit_lut = np.zeros(256, dtype=np.uint8)
+    digit_lut[8], digit_lut[25], digit_lut[43] = 0, 1, 2
+    grid_digits = digit_lut[raw]                        # (512, 8) in 0..2
+    grid_norm = 2 * grid_digits.astype(np.int32) + 1    # (512, 8) in 1/3/5
+    grid_u = (grid_digits.astype(np.int32) * _IQ2_XS_POW4).sum(-1)
+    kmap = np.full(65536, -1, dtype=np.int32)
+    kmap[grid_u] = np.arange(512, dtype=np.int32)
+
+    code = np.arange(3 ** 8, dtype=np.int32)
+    digits = np.empty((code.size, 8), dtype=np.int32)
+    tmp = code
+    for j in range(8):
+        digits[:, j] = tmp % 3
+        tmp = tmp // 3
+    u_all = (digits * _IQ2_XS_POW4).sum(-1)
+    u2c = np.full(65536, -1, dtype=np.int32)
+    u2c[u_all] = np.arange(code.size, dtype=np.int32)
+
+    pos = 2 * digits + 1
+    dist = ((pos[:, None, :] - grid_norm[None, :, :]) ** 2).sum(-1)      # (6561, 512) int32
+    combined = dist.astype(np.int64) * 512 + np.arange(512, dtype=np.int64)[None, :]
+    order = np.argsort(combined, axis=1)
+    sorted_dist = np.take_along_axis(dist, order, axis=1)
+    d0 = sorted_dist[:, 0]
+    gt = sorted_dist > d0[:, None]
+    first_gt = gt.argmax(axis=1)
+    d1 = np.where(gt.any(axis=1), sorted_dist[np.arange(code.size), first_gt], d0)
+    counts = (sorted_dist <= d1[:, None]).sum(axis=1)
+    width = int(counts.max())
+    nbr = np.zeros((code.size, width), dtype=np.uint16)
+    nbr[:, :width] = order[:, :width].astype(np.uint16)
+    nbr = np.where(np.arange(width)[None, :] < counts[:, None], nbr, np.uint16(0)).astype(np.uint16)
+    nbr_len = counts.astype(np.int32)
+    nbr_len[kmap[u_all] >= 0] = 0   # on-grid codes never reach the fallback
+
+    return {"map": kmap, "u2c": u2c, "nbr": nbr, "nbr_len": nbr_len,
+            "norm": grid_norm.astype(np.float32), "digits": grid_digits}
+
+
+def _iq2_xs_tables() -> dict:
+    global _IQ2_XS_TABLES
+    if _IQ2_XS_TABLES is None:
+        _IQ2_XS_TABLES = _build_iq2_xs_tables()
+    return _IQ2_XS_TABLES
+
+
+def _iq2_xs_fallback(L: np.ndarray, off: np.ndarray, xval: np.ndarray, waux: np.ndarray,
+                     scale_half: np.ndarray, tables: dict) -> np.ndarray:
+    """Replace each off-grid 8-value candidate in L with the reference's best two-distance neighbour.
+
+    L/off/xval/waux are (..., 2, 8) and scale_half is (..., 2).  Candidates are grouped by neighbour-list length
+    so the weighted (waux) squared error stays vectorised; this uses the reference's neighbour set, never a
+    global 512-point search.  The list is scanned in (distance, grid index) order and the first minimum wins."""
+    idx = np.nonzero(off.reshape(-1))[0]
+    if idx.size == 0:
+        return L
+    Lflat = L.reshape(-1, 8)
+    u = (Lflat[idx].astype(np.int32) * _IQ2_XS_POW4).sum(-1)
+    cb = tables["u2c"][u]
+    lens = tables["nbr_len"][cb]
+    scale_off = scale_half.reshape(-1)[idx]
+    xval_off = xval.reshape(-1, 8)[idx]
+    waux_off = waux.reshape(-1, 8)[idx]
+    nbr_tab, norm, gdigits = tables["nbr"], tables["norm"], tables["digits"]
+    for length in np.unique(lens):
+        if length == 0:
+            continue
+        sel = np.nonzero(lens == length)[0]
+        rows = idx[sel]
+        nbrs = nbr_tab[cb[sel], :int(length)].astype(np.intp)       # (k, length), list order kept
+        gn = norm[nbrs]                                              # (k, length, 8)
+        diff = scale_off[sel][:, None, None] * gn - xval_off[sel][:, None, :]
+        term = (waux_off[sel][:, None, :] * diff) * diff
+        d2 = _sum_last_f32(term)                                     # (k, length)
+        arg = np.argmin(d2, axis=1)                                  # first minimum = lowest (dist, index)
+        chosen = nbrs[np.arange(rows.size), arg]
+        Lflat[rows] = gdigits[chosen]
+    return Lflat.reshape(L.shape)
+
+
+def _quantize_iq2_xs_chunk(blocks: np.ndarray) -> np.ndarray:
+    tables = _iq2_xs_tables()
+    kmap = tables["map"]
+    n = blocks.shape[0]
+    xr = blocks.reshape(n, 16, 2, 8)
+    sigma2 = (_sum_last_f32(blocks * blocks) / np.float32(256.0)).astype(np.float32)
+    weight = np.sqrt(sigma2[:, None, None, None] + xr * xr).astype(np.float32)
+    waux = np.sqrt(weight).astype(np.float32)
+
+    # Move each half's signs into a 7-bit pattern; an odd count flips the smallest weighted magnitude (first tie).
+    neg = xr < 0
+    s_bits = (neg.astype(np.int32) * _IQ2_XS_BITS).sum(-1)
+    odd = (neg.sum(-1) & 1).astype(bool)
+    flux = (weight * xr) * xr
+    imin = np.argmin(flux, axis=-1)
+    s_final = s_bits ^ np.where(odd, np.int32(1) << imin.astype(np.int32), np.int32(0))
+    mag = np.abs(xr)
+    # xval is the magnitude for every position; the sign bits live in s_final.  An odd parity negates only imin.
+    flip_pos = _IQ2_XS_BIT_IDX[None, None, None, :] == imin[..., None]
+    xval = np.where(flip_pos & odd[..., None], -mag, mag).astype(np.float32)
+    block_signs = (s_final & 127).astype(np.int32)
+
+    xval16 = xval.reshape(n, 16, 16)
+    w16 = weight.reshape(n, 16, 16)
+    mx = xval16.max(axis=-1)
+    tiny = mx < GROUP_MAX_EPS
+    active = ~tiny
+    safe_mx = np.where(tiny, np.float32(1.0), mx).astype(np.float32)
+
+    L = np.zeros((n, 16, 16), dtype=np.int32)
+    scale = (mx / np.float32(5.0)).astype(np.float32)
+    is_on_grid = np.ones((n, 16, 2), dtype=bool)
+    best = np.zeros((n, 16), dtype=np.float32)
+
+    for istep in range(-9, 10):
+        trial_id = (np.float32(5.0) + np.float32(0.1) * np.float32(istep)) / safe_mx
+        half = (trial_id[..., None, None] * xval - np.float32(1.0)) * np.float32(0.5)
+        laux = np.clip(_nearest_int(half), 0, 2).astype(np.int32)
+        u = (laux * _IQ2_XS_POW4).sum(-1).astype(np.int32)
+        onaux = kmap[u] >= 0
+        if not onaux.all():
+            this_scale = (np.float32(1.0) / trial_id).astype(np.float32)
+            scale_half = np.repeat(this_scale[..., None], 2, axis=-1)
+            laux = _iq2_xs_fallback(laux, ~onaux, xval, waux, scale_half, tables)
+        q = np.float32(2.0) * laux.reshape(n, 16, 16).astype(np.float32) + np.float32(1.0)
+        sumqx = _sum_last_f32((w16 * xval16) * q)
+        sumq2 = _sum_last_f32((w16 * q) * q)
+        newscale = np.where(sumq2 > 0, sumqx / np.where(sumq2 > 0, sumq2, np.float32(1.0)),
+                            np.float32(0.0)).astype(np.float32)
+        better = active & (sumq2 > 0) & (sumqx * sumqx > best * sumq2)
+        L = np.where(better[..., None], laux.reshape(n, 16, 16), L)
+        scale = np.where(better, newscale, scale)
+        best = np.where(better, newscale * sumqx, best)
+        is_on_grid = np.where(better[..., None], onaux, is_on_grid)
+
+    L = np.where(tiny[..., None], np.int32(0), L).astype(np.int32)
+    scale = np.where(tiny, np.float32(0.0), scale).astype(np.float32)
+
+    # Halves still off grid after the winning trial: redo with the selected scale, then recompute the sub-block scale.
+    final_mask = (~is_on_grid).any(-1) & (scale > 0) & active
+    if final_mask.any():
+        id_fb = np.where(scale > 0, np.float32(1.0) / np.where(scale > 0, scale, np.float32(1.0)),
+                         np.float32(0.0)).astype(np.float32)
+        half = (id_fb[..., None, None] * xval - np.float32(1.0)) * np.float32(0.5)
+        l2 = np.clip(_nearest_int(half), 0, 2).astype(np.int32)
+        off_final = (~is_on_grid) & final_mask[..., None]
+        Lh = np.where(off_final[..., None], l2, L.reshape(n, 16, 2, 8))
+        scale_half = np.repeat(scale[..., None], 2, axis=-1)
+        Lh = _iq2_xs_fallback(Lh, off_final, xval, waux, scale_half, tables)
+        L = Lh.reshape(n, 16, 16)
+        q = np.float32(2.0) * L.astype(np.float32) + np.float32(1.0)
+        sumqx = _sum_last_f32((w16 * xval16) * q)
+        sumq2 = _sum_last_f32((w16 * q) * q)
+        newscale = np.where(sumq2 > 0, sumqx / np.where(sumq2 > 0, sumq2, np.float32(1.0)), scale)
+        scale = np.where(final_mask & (sumq2 > 0), newscale, scale).astype(np.float32)
+
+    flip = scale < 0
+    scale = np.abs(scale).astype(np.float32)
+    block_signs = np.where(flip[..., None], block_signs ^ 127, block_signs).astype(np.int32)
+
+    u_final = (L.reshape(n, 16, 2, 8) * _IQ2_XS_POW4).sum(-1).astype(np.int32)
+    grid_index = kmap[u_final]
+    if (grid_index < 0).any():
+        raise RuntimeError("IQ2_XS encoder left a code off the grid")
+    q2 = (grid_index | (block_signs << 9)).astype(np.uint16)
+    q2 = np.where(tiny[..., None], np.uint16(0), q2).astype(np.uint16)
+
+    max_scale = scale.max(axis=-1)
+    max_scale = np.where(max_scale > 0, max_scale, np.float32(0.0)).astype(np.float32)
+    d = (max_scale / np.float32(31.0)).astype(np.float32)
+    d16 = d.astype(np.float16)
+    id_ = np.where(d != 0, np.float32(1.0) / np.where(d != 0, d, np.float32(1.0)), np.float32(0.0))
+    level = np.clip(_nearest_int((id_[:, None] * scale - np.float32(1.0)) * np.float32(0.5)),
+                    0, 15).astype(np.uint8)
+    sc = np.zeros((n, 8), dtype=np.uint8)
+    for b in range(8):
+        sc[:, b] = (level[:, 2 * b] | (level[:, 2 * b + 1] << 4)).astype(np.uint8)
+
+    qs = q2.astype("<u2").view(np.uint8).reshape(n, 64)
+    out = np.concatenate([d16.view(np.uint8).reshape(n, 2), qs, sc], axis=1)
+    zero = max_scale == 0
+    if zero.any():
+        out[zero] = 0
+    return out
+
+
+def quantize_iq2_xs(blocks: np.ndarray) -> np.ndarray:
+    """blocks (n, 256) float32 -> (n, 74) uint8, ggml block_iq2_xs.
+
+    Port of quantize_row_iq2_xs_impl with unit importance weights (qw=1): the reference needs an imatrix, which
+    Xing4.1 does not carry, so this is not an official-imatrix IQ2_XS model even though the bytes are
+    reference-consistent.  Blocks are processed in internal chunks to bound the 19-trial temporaries."""
+    blocks = np.ascontiguousarray(blocks, dtype=np.float32)
+    if blocks.ndim != 2 or blocks.shape[1] != QK_K:
+        raise ValueError("IQ2_XS wants (n, %d) blocks, got %r" % (QK_K, blocks.shape))
+    n = blocks.shape[0]
+    out = np.empty((n, 74), dtype=np.uint8)
+    for at in range(0, n, _IQ2_XS_CHUNK_BLOCKS):
+        out[at:at + _IQ2_XS_CHUNK_BLOCKS] = _quantize_iq2_xs_chunk(blocks[at:at + _IQ2_XS_CHUNK_BLOCKS])
+    return out
+
+
+_ENCODERS = {"Q6_K": (quantize_q6_k, 210), "Q4_K": (quantize_q4_k, 144), "IQ4_XS": (quantize_iq4_xs, 136),
+             "IQ2_XS": (quantize_iq2_xs, 74)}
 _CHUNK_BLOCKS = 8192
 
 
@@ -357,7 +583,7 @@ def _quantize_bounds(bounds: tuple[int, int]) -> np.ndarray:
 
 
 def quantize_tensor(arr: np.ndarray, qtype, workers: int | None = None) -> np.ndarray:
-    """A float array -> the raw bytes the GGUF writer expects for Q6_K / Q4_K / IQ4_XS; other types raise KeyError.
+    """A float array -> the raw bytes the GGUF writer expects for Q6_K / Q4_K / IQ4_XS / IQ2_XS; other types raise KeyError.
 
     `workers` overrides default_workers(): rows are split into that many contiguous parts and each part is
     quantized in a forked child.  The bytes are identical to the serial loop below."""

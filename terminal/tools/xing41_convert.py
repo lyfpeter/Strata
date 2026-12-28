@@ -19,7 +19,7 @@ The tensor names follow dsv41's layer_tensor_map (a GGUF's llama.cpp spellings):
 Indexer k_norm's HF LayerNorm bias is folded into its weight here (the engine's norm path has
 no bias of its own).
 
-Usage: xing41_convert.py --model DIR --out FILE [--outtype iq4_xs|q6_k|q4_k] [--layers N]
+Usage: xing41_convert.py --model DIR --out FILE [--outtype iq4_xs|q6_k|q4_k|iq2_xs] [--layers N]
 """
 from __future__ import annotations
 
@@ -30,6 +30,9 @@ import sys
 import pathlib
 
 import numpy as np
+
+
+OUTTYPES = ("iq4_xs", "q6_k", "q4_k", "iq2_xs")
 
 
 class Target:
@@ -80,6 +83,19 @@ def expert_target(i, role, n_exp, index):
     return Target(p + f"ffn_{role}_exps.weight", hf, "q", parts=n_exp, op="experts")
 
 
+def expert_qtype_for(outtype, gguf):
+    """The GGUF tensor type used for routed expert matrices."""
+    return {"iq4_xs": gguf.GGMLQuantizationType.IQ4_XS, "q6_k": gguf.GGMLQuantizationType.Q6_K,
+            "q4_k": gguf.GGMLQuantizationType.Q4_K, "iq2_xs": gguf.GGMLQuantizationType.IQ2_XS}[outtype]
+
+
+def file_type_for(outtype, gguf):
+    """The GGUF general.file_type value advertised for an expert outtype."""
+    return {"iq4_xs": gguf.LlamaFileType.MOSTLY_IQ4_XS, "q6_k": gguf.LlamaFileType.MOSTLY_Q6_K,
+            "q4_k": gguf.LlamaFileType.MOSTLY_Q4_K_M,
+            "iq2_xs": gguf.LlamaFileType.MOSTLY_IQ2_XS}[outtype]
+
+
 def tensor_targets(cfg, index, layers=None):
     n = int(cfg["num_hidden_layers"])
     dense = int(cfg["first_k_dense_replace"])
@@ -110,21 +126,20 @@ def tensor_targets(cfg, index, layers=None):
     return out
 
 
-def metadata_entries(cfg, gguf):
+def metadata_entries(cfg, gguf, outtype="iq4_xs", layers=None):
     V = gguf.GGUFValueType
     A = "deepseek41"
     rs = cfg.get("rope_scaling", {})
     f32 = lambda x: float(np.float32(x))
     nl = int(cfg["num_hidden_layers"])
     mtp = int(cfg.get("num_nextn_predict_layers", 0) or 0)
-    ftype = {"iq4_xs": gguf.LlamaFileType.MOSTLY_IQ4_XS, "q6_k": gguf.LlamaFileType.MOSTLY_Q6_K,
-             "q4_k": gguf.LlamaFileType.MOSTLY_Q4_K_M}[args.outtype]
+    ftype = file_type_for(outtype, gguf)
     kv = int(cfg["kv_lora_rank"])
     rope = int(cfg["qk_rope_head_dim"])
     # --layers N keeps the first N blocks (a smoke-test file): the MTP stays out and the layer
     # lists shrink with the block count
-    keep = nl if args.layers is None else max(1, min(int(args.layers), nl))
-    mtp = 0 if args.layers is not None else mtp
+    keep = nl if layers is None else max(1, min(int(layers), nl))
+    mtp = 0 if layers is not None else mtp
     # compress_ratios: every trunk+MTP block writes its own full-context KV at ratio 1
     ratios = ",".join("1" for _ in range(keep + mtp))
     # kv_source_layer_ids: the engine's layer loop reads this list - every layer is a source
@@ -215,8 +230,7 @@ def convert(a) -> int:
     root = pathlib.Path(a.model)
     cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
     index = json.loads((root / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
-    qtype_out = {"iq4_xs": gguf.GGMLQuantizationType.IQ4_XS, "q6_k": gguf.GGMLQuantizationType.Q6_K,
-                 "q4_k": gguf.GGMLQuantizationType.Q4_K}[a.outtype]
+    qtype_out = expert_qtype_for(a.outtype, gguf)
 
     cache = {}
 
@@ -233,7 +247,7 @@ def convert(a) -> int:
     out = pathlib.Path(a.out)
     tmp = out.with_suffix(out.suffix + ".part")
     w = gguf.GGUFWriter(str(tmp), arch="deepseek41", use_temp_file=True)
-    for key, val, vtype, sub in metadata_entries(cfg, gguf):
+    for key, val, vtype, sub in metadata_entries(cfg, gguf, a.outtype, a.layers):
         if key == "general.architecture":
             continue
         w.add_key_value(key, val, vtype, sub)
@@ -296,16 +310,20 @@ def convert(a) -> int:
     return 0
 
 
-def main(argv=None) -> int:
-    global args
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="a Xing4.1-Preview HF directory")
     ap.add_argument("--out", required=True, help="the GGUF to write")
-    ap.add_argument("--outtype", choices=("iq4_xs", "q6_k", "q4_k"), default="iq4_xs")
+    ap.add_argument("--outtype", choices=OUTTYPES, default="iq4_xs")
     ap.add_argument("--dense-type", choices=("q6_k", "q4_k", "q5_k", "bf16"), default="q6_k",
                     help="the attention / FFN / head matrices' block type (bf16 keeps them large)")
     ap.add_argument("--workers", type=int, default=16, help="expert quantization workers (forked)")
     ap.add_argument("--layers", type=int, help="convert only the first N blocks (a test file)")
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
     args = ap.parse_args(argv)
     return convert(args)
 
