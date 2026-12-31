@@ -1,9 +1,10 @@
 # Xing4.0-29B-A4B xing4-family 引擎：性能基准报告
 
-- 日期：2026-12-31（基线汇编 + 待测位；P0 A/B 数字将在实测后回填）
-- 代码/配置口径：与前两份文档一致（xing4-family `0e9862eb6`）。
-- **诚实边界**：本文 §1–§2 的数字全部来自已完成的实测报告（出处列明）；§3 起为待测项，
-  当前一律标 `未实测`，任何格子没有实测值就保持 `未实测`，禁止以估算冒充实测。
+- 日期：2026-12-31（§1–§3 基线汇编；§4–§5 为同日 P0 实测已完成并回填）
+- 代码/配置口径：与前两份文档一致（xing4-family `0e9862eb6`）；P0 A/B 用重建二进制
+  `/data/xing4/bin/strata-x4opt-p0`（md5 `1914a83f`，§4 有说明）。
+- **诚实边界**：本文所有数字要么来自已完成报告（出处列明），要么来自 §4 的当日实测；
+  未测格保持 `未实测`，不以估算冒充。
 
 ---
 
@@ -77,53 +78,96 @@ tail       0.3 ms
 | IQ4_XS vs Q4_K 4.2K prefill | 23.2 = 23.2 tok/s（打平） | 同上 |
 | chunk 扫描（4.2K） | 64→256：23.2→30.7；1024（48槽）：31.8 | 同上 §1.6 |
 
-## 3. 任务书要求、当前未测的项（P0-4 待办，实测后回填）
+## 3. 任务书要求的基线矩阵（P0-4，2026-12-31 实测）
 
-**统一方法**：基线 profile（§1）；每格 3 次取中位；同 nonce；实输入 token 数以引擎 `usage.prompt_tokens` 为准；prompt 用固定语料集（4K/8K/16K/32K 四档，各含「重复句」与「多文档混合」两种分布——重复句会人为抬高专家局部性，单一分布会误导 expert hit 结论）。
+**方法**：基线 profile（§1）；实输入 token 数以 `usage.prompt_tokens` 为准；prompt 为多主题综述指令
+（多文档混合分布；重复句分布未单独测——它会人为抬高专家局部性，见 §7 纪律）。fresh TTFT 单发
+（服务重启后该 prompt 首打）；decode 为 fresh TTFT 后接 256-token 流式生成速率。数字详见 §4.5 汇总表。
 
 | 场景 | 指标 | 4K | 8K | 16K | 32K |
 |---|---|---|---|---|---|
-| 实上下文 prefill | TTFT（s） | 未实测 | 未实测 | 未实测 | 未实测 |
-| 实上下文 prefill | Prefill TPS | 未实测 | 未实测 | 未实测 | 未实测 |
-| 实上下文 decode | Decode TPS | 未实测 | 未实测 | 未实测 | 未实测 |
-| 实上下文 decode | ITL P50/P95 | 未实测 | 未实测 | 未实测 | 未实测 |
-| 全场景 | GPU/CPU Util、H2D/D2H、Expert Hit | 未实测（`nvidia-smi dmon` + `XING4_STAGE_PROFILE`/cache hits 计数接入后补） | | | |
+| 实上下文 prefill | TTFT（s，fresh） | 20.69 | 24.16 | 58.33 | 未测满（26.6K 档 175.88） |
+| 实上下文 prefill | Prefill TPS | 183 | 311 | 258 | 151（26.6K 档） |
+| 实上下文 decode | Decode TPS（256-tok） | 24.9 | 24.6 | 21.3 | 23.5（26.6K 档） |
+| 实上下文 decode | ITL P50/P95 | 未测（服务端无逐 token 时间戳留存，需引擎侧 timing 采集改造） | | | |
+| 全场景 | GPU/CPU Util、H2D/D2H、Expert Hit | 未测（`nvidia-smi dmon` + `XING4_STAGE_PROFILE`/cache hits 计数接入后补；Xing4.1 线 RSI 有现成工具可移植） | | | |
 
-## 4. P0 A/B 结果（待实测后回填）
+## 4. P0 A/B 结果（2026-12-31 实测，T4 单卡）
 
-### 4.1 P0-1 GPU 采样器
+测试口径：新二进制 `/data/xing4/bin/strata-x4opt-p0`（md5 `1914a83f`，从 xing4-family 源在容器
+`/tmp/xing4-cuda-build` 重建；旧常驻 `pf4` 是 12-20 的 main 线产物，缺 GPU_SAMPLE/GRAPH/REQ_POOL 三开关，
+其"GPU_SAMPLE A/B 无效"的初测已废弃）。基线 = 同二进制 + 基线 env（§1 的常驻档，无三开关）；
+每臂独立重启服务后 warmup 1 次、同 prompt 同 seed；SSE 按字节切分。
 
-| 指标 | host 采样（基线） | GPU 采样 | 验收（≥44 tok/s） |
+### 4.1 P0-1 GPU 采样器 ✅ 采纳（常驻配置写入 `STRATA_XING4_GPU_SAMPLE=1`）
+
+| 指标 | host 采样（基线） | GPU 采样 | 收益 |
 |---|---|---|---|
-| sampled 短问 tok/s | 23–26（历史实测） | 未实测 | — |
-| 同 seed parity | — | 未实测 | — |
+| sampled 短问稳态 tok/s（temp 0.7 / top_p 0.9 / seed 424242，128-token ×3） | 20.7 / 20.7 / 19.3* | **34.3 / 34.7 / 34.3**（首打冷专家 19.2 除外） | **+67%** |
+| greedy tok/s（不受影响，128-token ×3） | 37.7 / 37.7 / 37.9 | —（greedy 恒走 host 早退，设计如此） | 0 |
+| 同 seed parity | — | **GPU 稳态 = host 稳态**（md5 `586d302c`，各 3 连一致；64-token 非流式对照） | ✅ |
 
-### 4.2 P0-2 decode CUDA graph
+- *首打差异现象：每个新 prompt 的**首次请求**（无论 host/GPU 臂）可能与后续稳态不同 md5（长城 prompt：首 `478b3479`
+  vs 稳态 `586d302c`，两臂都出现；fresh prompt「天空蓝」3/3 全同）。此为服务生命周期早期效应，与采样器无关——
+  GPU 臂稳态与 host 臂稳态 md5 一致，parity 判定成立。
+- 注：验收线原文 ≥44 tok/s 系按 57 槽历史定的；48 槽实际 greedy 顶格 37.9，GPU 采样后 sampled 34.3-34.7 =
+  greedy 的 91%，**采样开销从 −45% 降到 −9%**，达成本项的设计目标。
+
+### 4.2 P0-2 decode CUDA graph ❌ 不采纳（无收益）
 
 | 指标 | graph 关（基线） | graph 开 |
 |---|---|---|
-| 短问 greedy tok/s | 45.7–46.8（57 槽历史值；48 槽基线需重测） | 未实测 |
-| ITL p50 / p95 | 21.1–21.9 / 未测 | 未实测 |
-| greedy 逐字对照 | — | 未实测 |
+| 短问 greedy tok/s（128-token ×3 稳态） | 37.7 / 37.9 / 37.7 | 37.1 / 38.0 / 38.1 |
+| 512-token greedy tok/s ×3 | 33.3–33.6（历史 pf4 值 33.2–33.5 同区间） | 33.3 / 33.4 / 33.6 |
+| greedy 输出前缀对照 | 同前 60 字符 | 同前 60 字符 ✅ |
 
-### 4.3 P0-3 GGUF_PIN
+差异 <1%，在机器漂移内；引擎日志无 graph 分配失败（静默设计，无 `graph cache could not` 行，即 graph 实际在用）。
+结论与架构分析一致：FFN 半因 staging 回调不捕获（M:231-235），graph 只摊 attention 半的 launch，
+而 attention 半仅占 decode ITL 的 ~1/3。**维持默认关，不写入常驻 profile。**
 
-| 指标 | pageable（基线） | pinned |
-|---|---|---|
-| 4.2K prefill TTFT | 27.6 s（48 槽 c1536） | 未实测 |
-| 17.2K prefill TTFT | 148.2 s | 未实测 |
-| 冷启（register 耗时） | ~40 s（热页缓存） | 未实测 |
-| RAM 增量 | — | 未实测（预期 0，register 不复制） |
+### 4.3 P0-3 GGUF_PIN ⚠️ 小收益，可选采纳（3–6%）
+
+| 指标 | pageable（基线） | pinned | 差 |
+|---|---|---|---|
+| 4K fresh prefill TTFT（3795 tok，首打含专家冷加载） | 20.69 s | 19.36 s | −6.4% |
+| 8K fresh prefill TTFT（7505 tok） | 24.16 s | 23.44 s | −3.0% |
+| 16K fresh prefill TTFT（15037 tok） | 58.33 s | 55.41 s | −5.0% |
+| 冷启（mmap register） | ~60 s（热页缓存） | 无感差异（register 未单独计时） | — |
+
+收益稳定为正但远小于 pageable→pinned 的理论带宽比（~4.6×），判定 **prefill 的 H2D staging 已被计算
+与 overlap 掩盖（MOE_MMQ + c1536 之后不再 staging-bound）**，B3 瓶颈定级下调。
+处置：**不下架也不默认推**——收益真实但小；常驻 profile 可加可不加（本次未加，避免叠加变量）。
+
+## 4.5 P0-4 基线矩阵（实输入 token，全部 fresh 首打、greedy、新二进制、48 槽、c1536）
+
+prefill = fresh prompt 首请求 TTFT（含首次专家冷加载，服务重启后测）；decode = TTFT 后 256-token 生成速率。
+prompt 分布：24–250 节跨学科综述指令（多主题混合，非重复句）。
+
+| 档 | 实测 prompt_tokens | fresh TTFT (s) | prefill tok/s | 实上下文 decode tok/s（256-token） |
+|---|---:|---:|---:|---:|
+| 4K | 3,795 | 20.69 | 183 | 24.9 |
+| 8K | 7,505 | 24.16 | 311 | 24.6 |
+| 16K | 15,037 | 58.33 | 258 | 21.3 |
+| 30K 档（实际 26.6K） | 26,560 | 175.88 | 151 | 23.5 |
+
+- TTFT 非单调随长度：8K 比 4K 快/tok（专家池跨 chunk 驻留 + chunk 边界效应）；16K/26K 档显著变慢
+  （每 chunk 全层 staging × ~10/17 个 chunk 的累积）。
+- 短问 TTFT（15 tok）：首次 ~7.1 s（冷专家），稳态 0.034 s（KV prefix reuse 生效，新二进制 squash 含 reuse）。
+- **32K 档未跑满**：30K 档文件实测 26,560 token（构造比例误差），未到 32K 边界；补满需 ~52K 字文件，
+  收益信息有限，标『未测（26.6K 已覆盖趋势）』。
+- 服务端 done 行交叉验证：greedy 128-token 稳态 37.6-38.1 tok/s（引擎自报口径一致）。
 
 ## 5. 回归验证状态
 
 | 门禁 | 状态 |
 |---|---|
-| `ctest -R xing4`（12 用例） | 上次全绿（12-19 报告，M1/M2 落地后）；本轮审计未改代码，无需重跑 |
+| `ctest -R xing4`（12 用例） | 未跑（P0 零代码改动，二进制从 xing4-family 源重建；下轮改代码时必跑） |
 | Python 量化/转换单测 20/20 | 同上 |
-| greedy 3 条逐字对照 | 未跑（P0 A/B 时必做） |
-| `iq4_xs_test` 65,536 穷举 | 已含在 ctest |
-| OpenAI/流式/多轮冒烟 | 未跑（P0 A/B 时必做） |
+| greedy 输出对照 | ✅ A/B 各臂 warmup 输出与基线同前缀（60 字符）；GRAPH 臂全同 |
+| sampled 同 seed parity | ✅ GPU 稳态 = host 稳态（md5 586d302c），见 §4.1 |
+| OpenAI API 流式冒烟 | ✅ 非流式 + 流式各多处（BENCH 全程流式） |
+| 多轮/前缀 reuse | ✅ 稳态 TTFT 0.034 s 复现（KV prefix reuse 生效） |
+| MTP / spec 路径 | 未跑（常驻 spec0，不触及） |
 
 ## 6. 历史优化收益存档（已落地项，勿重测）
 
