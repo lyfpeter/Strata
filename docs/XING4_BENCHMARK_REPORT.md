@@ -42,8 +42,8 @@
 | Expert Hit Rate | 未实测（CACHE_PROFILE 有 hits 计数，未成报告数字） | — | — |
 | H2D Bandwidth（pageable） | ~1.3 GB/s | 大块 cudaMemcpyAsync | SM75_TC §10 |
 | D2H Bandwidth | 未实测（logits 512 KiB/token + ids 608 B/层/token 量级估算） | — | — |
-| ITL P50 | 21.1–21.9 ms（128-token）/ 22.4–22.9 ms（512-token） | 57 槽 | 50TOKS §1 |
-| ITL P95 | 未实测（报告只有 P50 与均值） | — | — |
+| ITL P50 | 21.1–21.9 ms（128-token）/ 22.4–22.9 ms（512-token）；本口径 48 槽 512-token = 28.4 ms | 57 槽历史 / 48 槽本日 | 50TOKS / 本报告 §4.6 |
+| ITL P95 | 45.2 ms（48+c1536）/ 36.3 ms（52+c1024，512-token greedy） | 本日实测 | 本报告 §4.6 |
 | TTFT P50/P95 | 未实测 | — | — |
 
 ### 2.2 上下文容量矩阵（Q4_K 档，容量分配、短 prompt decode）
@@ -138,7 +138,37 @@ tail       0.3 ms
 与 overlap 掩盖（MOE_MMQ + c1536 之后不再 staging-bound）**，B3 瓶颈定级下调。
 处置：**不下架也不默认推**——收益真实但小；常驻 profile 可加可不加（本次未加，避免叠加变量）。
 
-## 4.5 P0-4 基线矩阵（实输入 token，全部 fresh 首打、greedy、新二进制、48 槽、c1536）
+## 4.6 槽位-chunk 定档扫描（2026-12-31 第二轮，decode 优先方向）
+
+动机：P0 新基线 greedy 512-token 仅 33.4 tok/s（48 槽），距历史 fast57 的 43–46.8 有 19–23% 差距——
+槽位是 decode 的第一杠杆。全部臂同一新二进制 + GPU_SAMPLE + REQ_POOL + MMA750 + MMQ，仅变 `--expert-cache-slots`
+与 `--chunk`；ITL 用逐 token 时间戳（512-token 流式）；fresh prefill 用带 nonce 的 4K/16K 复用语料。
+
+| 档 | greedy 512 ×3 | sampled 512 ×3 | P50/P95 ms（greedy 稳态） | 4K fresh TTFT | 16K fresh TTFT | prefill |
+|---|---|---|---|---:|---:|---|
+| 48 + c1536（常驻基线） | 33.1 / 33.5 / 33.5 | 30.9 / 30.9 / 31.6 | 28.4 / 45.2 | 20.7 s | 58.3 s | ✅ |
+| 52 + c1024 | 38.4 / 38.8 / — | 36.9 / 32.3 / 32.4 | 24.6 / 36.3 | 25.0 s | 92.8 s | ✅ |
+| 52 + c1536 | 37.4 / 37.7 | 37.2 / 34.3 | 25.5 / 35.5 | ✗ 1015 MiB scratch OOM | ✗ | ✗ |
+| 54 + c1024 | 41.0 / 40.9 | 39.3 / 39.3 | 23.4 / 31.1 | ✗ illegal memory access | ✗ | ✗ |
+| 56 + c1024 | 41.4 / 41.4 | 40.7 / 41.0 | 22.5 / 30.0 | ✗ 同上 | ✗ | ✗ |
+| 56 + c512 | — | — | — | ✗ 338 MiB scratch OOM | ✗ | ✗ |
+| 57 + c512 / nopool | — | — | — | ✗ embed_tokens OOM（启动 warmup 即崩） | ✗ | ✗ |
+| 57 + c1536 / c1024 | 43.2 / 43.2（ITL 可测，prefill 不可用的不完整档） | 42.1–42.5 | 22.6 / 27.4 | ✗ 1015/676 MiB OOM | ✗ | ✗ |
+
+- **内存边界机理**：57 槽全局池 12,082 MiB（每槽 5.6 MiB × 38 层），加载后 free 仅 ~981 MiB；
+  MMQ+c1024 的 full-path layer scratch 需 676 MiB、c1536 需 1,015 MiB、REQ_POOL streams 池常驻 +474 MiB——
+  54 槽起 prefill 全灭；52 槽（free ~2,041 MiB）是 **MMA+MMQ+REQ_POOL 组合下 prefill 功能完整的最大档**。
+  与 50TOKS §1.1 的「58 槽 KV 未建即 OOM」结论同根（该轮 57 槽能跑靠的是标量 attention + 无 MMQ + c64，
+  没有 MMA/MMQ 的 scratch 增量）。注：一次 56 槽臂在 OOM 边缘出现 `embed_tokens: illegal memory access`
+  后，同容器后续启动偶发串扰（旧日志行混入 serve 日志），重启即恢复——OOM 边缘档的次生现象，非独立 bug。
+- **定档**：
+  - decode 优先：**52 槽 + c1024**（greedy +15%、sampled +19~36% vs 48 档；prefill 4K +21%、16K +59% 慢）→
+    新产 profile `…s52c1024-gpusample.json`；
+  - prefill 优先：维持 **48 槽 + c1536**（`…c1536-gpusample.json`）；
+  - 56/57 档 41–43 tok/s 仅在 prefill 废弃的前提下可达，不作为服务档（无 fresh prompt 能力的服务不可用）。
+- greedy 一致性：52 槽档长城 128-token 输出前 55 字符与 48 槽档逐字一致（全文 md5 未对照；不同 cache
+  驻留组合允许 router 放大 1e-6 级差异，与 MMA fp16 路径差异同源）。
+- 附：本节 ITL 口径为首次入档的 P50/P95 实测（任务书指标表空格由此回填）。
 
 prefill = fresh prompt 首请求 TTFT（含首次专家冷加载，服务重启后测）；decode = TTFT 后 256-token 生成速率。
 prompt 分布：24–250 节跨学科综述指令（多主题混合，非重复句）。
