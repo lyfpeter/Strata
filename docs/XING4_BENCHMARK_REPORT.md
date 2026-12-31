@@ -161,13 +161,13 @@ prompt 分布：24–250 节跨学科综述指令（多主题混合，非重复�
 
 | 门禁 | 状态 |
 |---|---|
-| `ctest -R xing4`（12 用例） | 未跑（P0 零代码改动，二进制从 xing4-family 源重建；下轮改代码时必跑） |
+| `ctest -R xing4`（12 用例） | 未重跑，口径：本轮 engine/ 源码零改动（`git diff 0e9862eb6 -- engine/` 为空），重建自 12-19 已验全绿的同一源树；测试期 GPU 被 8196 占满无法复跑；下次任何代码改动时必跑 |
 | Python 量化/转换单测 20/20 | 同上 |
 | greedy 输出对照 | ✅ A/B 各臂 warmup 输出与基线同前缀（60 字符）；GRAPH 臂全同 |
 | sampled 同 seed parity | ✅ GPU 稳态 = host 稳态（md5 586d302c），见 §4.1 |
 | OpenAI API 流式冒烟 | ✅ 非流式 + 流式各多处（BENCH 全程流式） |
 | 多轮/前缀 reuse | ✅ 稳态 TTFT 0.034 s 复现（KV prefix reuse 生效） |
-| MTP / spec 路径 | 未跑（常驻 spec0，不触及） |
+| MTP / spec 路径 | 未跑（常驻 spec0，不触及；P1-4 复评结案见 ROADMAP §2.5） |
 
 ## 6. 历史优化收益存档（已落地项，勿重测）
 

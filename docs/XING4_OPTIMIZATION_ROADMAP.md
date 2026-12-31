@@ -1,6 +1,7 @@
 # Xing4.0-29B-A4B xing4-family 引擎：分阶段优化路线图
 
-- 日期：2026-12-31（第一阶段审计后定稿，用户已确认 P0→P1 顺序、P2 暂缓）
+- 日期：2026-12-31（第一阶段审计后定稿，用户已确认 P0→P1 顺序、P2 暂缓；
+  **同日 P0 实测完成、P1 逐项量化结案**，终态见 §1.5 / §2.5）
 - 前置文档：[XING4_ARCHITECTURE_AUDIT.md](XING4_ARCHITECTURE_AUDIT.md)、
   [XING4_PERFORMANCE_ANALYSIS.md](XING4_PERFORMANCE_ANALYSIS.md)（瓶颈编号 B1–B7 沿用）
 - 执行原则：先审计再优化（已完成）；先小范围再扩大；每项独立提交、独立 A/B、无收益即回滚；
@@ -54,6 +55,18 @@
 
 **P0 汇报门**：P0-1/2/3 三项 A/B 完成后汇报一次，确定 P1 取舍。
 
+### 1.5 P0 终态（2026-12-31 实测，详见 BENCHMARK_REPORT §4）
+
+| 项 | 结果 | 处置 |
+|---|---|---|
+| P0-1 GPU 采样器 | sampled 20.7 → **34.3–34.7 tok/s（+67%）**，稳态 parity md5 一致 | **采纳**：常驻 profile 已写入 |
+| P0-2 decode graph | <1%（37.1–38.1 vs 37.7–37.9），FFN 半不可捕获故只摊 attention 半 | **不采纳**，维持默认关 |
+| P0-3 GGUF_PIN | fresh TTFT −3.0~−6.4%，staging 已非瓶颈（B3 降级） | 可选不默认 |
+| P0-4 基线矩阵 | 3795/7505/15037/26560 tok 全档 fresh TTFT + decode 入档 | 完成（BENCHMARK §3/§4.5） |
+
+附加落地：常驻 profile 换代 `…c1536-gpusample.json`（新二进制 `strata-x4opt-p0` + GPU_SAMPLE=1
++ REQ_POOL=1；旧 c1536-final 保留回滚）。
+
 ## 2. P1 — 单点代码优化（第二优先级，逐项独立提交）
 
 ### P1-1 full-path chunk setup 池化（B6）
@@ -80,11 +93,23 @@
 - **内容**：draft 步 streamSync+mlogits D2H（T:295-300）与 seed 同步拷贝（R:325-339/370/417-426）批量化/异步化；verify 窗 T≤8 已走 mmvq 多列（mat.cu:496-501）。
 - **验收**：端到端 tok/s > spec0（56.8% 接受率下需 verify <45 ms/轮；达不到维持 spec0）。
 
+### 2.5 P1 终态（2026-12-31 逐项量化，全部记录不实施）
+
+| 项 | 量化 | 结论 |
+|---|---|---|
+| P1-1 代码项（kv_pos/ids 池化） | streams 大头已由 REQ_POOL 覆盖（F:1671 判定与 full_path 无关，profile 已加）；剩余 kv_pos 恒等表（128 KB/chunk）+ d_ids/d_weights（小 malloc×2/chunk）≈1–3 ms/chunk（c1536 下 4.2K=3 chunk） | **不实施**：已按配置面落地（REQ_POOL=1 入 profile），代码项收益在 malloc 缓存热后趋零 |
+| P1-2 跨 chunk 专家驻留 | c1536 档 chunk 数少（4.2K=3），full-path 每层全量 64 专家 staging 的 miss 换 cached 双份 H2D+D2D 未必占优；P0-3 已证 staging 非 TTFT 主项 | **不实施**：B3 降级后失去立项前提 |
+| P1-3 MMA direct 输出 | decode 常态 split=64（pick_splits_tc：tiles=2/resident=80/units=512 → cost 最优 n=64），part/pmd 往返 ≈512 KB/token ≈0.4 ms，占 latent-attn 3.9 ms 的 ~10%、全 token 的 **1–2%**；且 split>1 时在线归并必需 part，只有 split==1 场景（大 prompt，本就快）可省 268 MB/层 | **不实施**：收益 ≤2%，配不上引擎 API 路径切换 + 全量数值验证矩阵的成本 |
+| P1-4 MTP | verify 62.3 ms ≈ 2 行全前向真实成本（2×33.8=67.6 观测吻合）；graph 无收益侧面印证 launch/同步份额可忽略 → 触发条件（>30% launch 占比）不成立 | **结案**：维持 `--spec 0`；Xing4.1 线的 MTP drafter 是未来新工作，不属本线 |
+
+P1 总结：四项全部走完「量化→裁决」，无一需要改代码；本阶段净产出 = 常驻 profile 换代
+（GPU_SAMPLE + REQ_POOL）与完整的决策依据记录。
+
 ## 3. P2 — 结构性优化（第三优先级，证据门槛制）
 
 | # | 项 | 立项门槛 |
 |---|---|---|
-| P2-1 | distinct 专家 H2D 合并（id 排序成连续段，3×N 小拷贝 → 少数大拷贝） | P0-3 pinned 后 staging 仍占 prefill TTFT >30% |
+| P2-1 | distinct 专家 H2D 合并（id 排序成连续段，3×N 小拷贝 → 少数大拷贝） | P0-3 已证 staging 仅占 TTFT 小头 → **门槛未过，挂起** |
 | P2-2 | 高频专家跨 token 预测预取 | decode 仍 staging-bound 且 PREFETCH 负优化根因（distinct vs 全量）被 P2-1 消除 |
 | P2-3 | 长上下文 KV 读优化（B5：MMA Loader 16-head tile 去重反量化 / 标量 head 共享复读） | 32K 实上下文 decode 在 P0/P1 后仍 <20 tok/s |
 | P2-4 | 多 GPU 负载均衡 | 有第二张卡接入本项目时再议（当前 T4 单卡） |
