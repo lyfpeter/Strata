@@ -27,7 +27,7 @@ add_library(strata_xing4_gguf STATIC src/xing4_gguf/ihc.cu src/xing4_gguf/moe_gp
 target_include_directories(strata_xing4_gguf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/xing4_gguf
                            PRIVATE ${_strata_gpu_include_directories})
 target_compile_options(strata_xing4_gguf PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
-target_link_libraries(strata_xing4_gguf PUBLIC strata_kernels strata_warnings CUDA::cudart CUDA::cublas
+target_link_libraries(strata_xing4_gguf PUBLIC strata_kernels strata_gguf_common strata_warnings CUDA::cudart CUDA::cublas
                       ${_strata_gpu_runtime_target})
 # The opt-in device sampler (STRATA_XING4_GPU_SAMPLE=1): CUDA-only, like the rest of this archive.
 target_sources(strata_xing4_gguf PRIVATE src/xing4_gguf/gpu_sampler.cu)
@@ -75,6 +75,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(xing4_forward_smoke tests/xing4_gguf/forward_smoke.cu)
   target_include_directories(xing4_forward_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                              ${_strata_gpu_include_directories})
-  target_link_libraries(xing4_forward_smoke PRIVATE strata_xing4_gguf strata_kernels
+  target_link_libraries(xing4_forward_smoke PRIVATE strata_xing4_gguf strata_prefill strata_kernels
                         strata_warnings ${_strata_gpu_runtime_target})
 endif()

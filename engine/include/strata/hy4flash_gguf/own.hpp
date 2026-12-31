@@ -13,6 +13,11 @@
 #endif
 
 #include <atomic>
+#include <stdexcept>
+#include "strata/gguf_common/own/kernels.hpp"
+#include "strata/gguf_common/own/device.hpp"
+#include "strata/gguf_common/own/act_quant.cuh"
+
 
 namespace strata::hy4_flash::own {
 
@@ -36,26 +41,26 @@ template <class T> inline void store_release(volatile T* p, T x) {
 #endif
 }
 
-/// out[r][c] = x[r][c] * rsqrt(mean_c(x[r][c]^2) + eps) * (w ? w[c] : 1) for `rows` rows of `cols` floats.
-/// `out` may be `x` (in place). fp32 throughout; the sum of squares is a fixed-shape reduction (one block a row), so a
-/// row's bits do not depend on `rows` or on the launch.
-void rms_norm_block(const float* x, const float* w, float* out, std::int64_t rows, std::int64_t cols, float eps,
-                    void* stream);
+// The shared `own` implementations (kernels, quantisers, format traits, device helpers) live in
+// gguf_common::own; importing that namespace keeps every family call site (own::ActBlock, own::quantize_act,
+// own::compute_major, ...) resolving unchanged.
+using namespace strata::gguf_common::own;
 
-/// In place, weighted: `rms_norm_block(x, w, x, ...)`. (Kept as the name the call sites already use.)
-void rms_norm_weighted_wide(float* x, const float* w, std::int64_t rows, std::int64_t cols, float eps, void* stream);
+// rms_norm_block / rms_norm_weighted_wide: shared implementations (src/gguf_common/own/rms_norm.cu),
+// brought in by gguf_common/own/kernels.hpp and re-exported here for the family's own:: call sites.
 
-/// The Hy4 router: sigmoid gating with a selection bias.  Defined by the model, not by any implementation:
-///   p_e = 1 / (1 + exp(-logit_e));   rank experts by p_e + bias_e (bias == nullptr: 0), larger first, an exact tie in
-///   float32 going to the LOWER expert index;   the k best, best first, are ids[t*k + r];
-///   weights[t*k + r] = p_{id_r} / max(sum_r p_{id_r}, 2^-14) * scale   (the UNBIASED p; scale 0 behaves as 1).
-/// True for k == 16 and k <= n_expert <= 4096.
-bool router_sigmoid_supported(int n_expert, int k);
+// router_sigmoid_supported / router_sigmoid: shared implementations (src/gguf_common/own/router.cu,
+// k a kernel argument so top-4 and top-16 families share one binary). The shared contract accepts any
+// 1 <= k <= 16; the Hy4-Flash family's model is top-16 (k == 16), so the family keeps that stricter
+// contract here (other k values belong to the softmax path, a different contract).
+inline bool router_sigmoid_supported(int n_expert, int k) { return k == 16 && n_expert >= k && n_expert <= 4096; }
 
-/// `logits` [n_tok, n_expert] F32; outputs `ids` int32 [n_tok, k], `weights` F32 [n_tok, k]. One block a row: a row's
-/// result does not depend on the other rows or the launch. No allocation, no synchronisation; invalid use throws
-/// std::invalid_argument.
-void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, float* weights, int n_expert, int k,
-                    int n_tok, float scale, void* stream);
+inline void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, float* weights, int n_expert, int k,
+                           int n_tok, float scale, void* stream) {
+    if (!router_sigmoid_supported(n_expert, k))
+        throw std::invalid_argument("router_sigmoid: the Hy4-Flash router contract is k == 16 and 16 <= n_expert <= 4096");
+    ::strata::gguf_common::own::router_sigmoid(logits, bias, ids, weights, n_expert, k, n_tok, scale, stream);
+}
+
 
 }  // namespace strata::hy4_flash::own
