@@ -32,6 +32,10 @@
 
 namespace strata::hy4_flash::own {
 
+// The shared primitives (act format / quantisers / device helpers / IQ4_XS lookups) live in
+// gguf_common::own now; importing them keeps this namespace's every family call site resolving.
+using namespace ::strata::gguf_common::own;
+
 constexpr int kTypeF32 = 0;
 constexpr int kTypeF16 = 1;
 constexpr int kTypeQ8_0 = 8;

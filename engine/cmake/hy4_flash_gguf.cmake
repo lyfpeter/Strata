@@ -3,7 +3,7 @@ add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu s
     src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu)
 target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(strata_hy4_flash_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
-target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
+target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas strata_gguf_common)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   # Strata own tensor-core MLA attention (strata/kernels/mla_latent_attn.hpp); replaces the third-party-derived kernel
   target_sources(strata_kernels PRIVATE src/kernels/cuda/mla_latent_attn.cu)

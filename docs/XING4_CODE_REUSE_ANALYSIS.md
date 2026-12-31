@@ -135,3 +135,30 @@ B 档的正确做法是**在下一个家族立项时**做（届时三份拷贝�
   （反量化）。
 - CMake 复用证据：engine/cmake/xing4_gguf.cmake 的 `target_link_libraries(strata_xing4_gguf PUBLIC
   strata_kernels …)` + mla kernel 去重注入。
+
+## 8. A 档落地记录（2026-12-31，commit `本提交`）
+
+**结果**：A 档五个簇全部下沉完成，净删 ~960 行双份维护面（44 文件，+272/−2464）。
+
+| 簇 | 落点 | 形态 |
+|---|---|---|
+| 采样器 | `gguf_common::Sampler` | 实现 src/gguf_common/sampler.cpp；家族 hpp 转发 + using 重导出 |
+| act 原语 + IQ4_XS 查表 | `gguf_common::own` | 纯头 6 个迁 include/strata/gguf_common/own/；家族留纯转发 |
+| rms_norm / router | src/gguf_common/own/*.cu | router 取 xing4 版超集（k 为 kernel 参数，服务 top-16 家族） |
+| dense GEMM | src/gguf_common/pgemm/dense_gemm.cu | xing4 主体 + hy4 线 `set_stream` 合成超集 |
+| 接口面 | own.hpp / own_decode.hpp | 家族 ns 内 `using namespace gguf_common::own`（kType* 常量表保留家族差异） |
+
+**验证**（容器 strata-dev，sm75 双家族全量重编）：
+
+- `ninja strata` 35/35 零 error（新库 libstrata_gguf_common.a 产出，二进制 md5 `0afc540a4`）；
+- ctest 16/16 全绿：xing4 CPU×8 + GPU×4（ihc/moe/layer/iq4_xs 穷举）+ hy4_flash_own_rows +
+  own_only×2 + share_own_rule（own 纪律门禁随新结构通过）；
+- cleanroom 门禁双 CLEAN：check_no_mmq（bytes/nm/cuobjdump 三步零命中，脚本对超大二进制
+  cuobjdump 有超时现象，已用等价命令人工复扫确认）+ check_no_ggml --sources（73 处 provenance
+  措辞 0 problem）。
+
+**注意事项（后续改动 relevant）**：
+
+- 容器 /work/Strata 的 hy4 是 Xing4.1 WIP 版（比 xing4-family 新），下沉是在其上编译验证的；
+  本提交只落 xing4-family 侧树。Xing4.1 分支合入本提交时 own_decode.hpp 等会走正常合并。
+- B 档维持原判：热路径簇（prompt_gemm/mat/prefill_moe/decode_mv）等第三个家族立项时再并。
